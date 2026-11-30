@@ -375,6 +375,36 @@ class CHPi(Interaction):
     (H...centroid), ``chpi_angle`` and ``normal_angle``. The ligand indices are
     ``(C, H)`` and the protein indices are the ring atoms.
 
+    By default every sp3 C-H is considered, including exocyclic groups such as
+    the hydroxymethyl C6 of hexoses, the C6 methyl of fucose/rhamnose and
+    N-acetyl methyls. To only consider the C-H groups of the sugar ring itself
+    (classical stacking of the ring face on the aromatic ring), restrict the
+    SMARTS to ring carbons with ``ch="[#6X4;R]-[#1]"``. On the validation set in
+    ``examples/glycan/validation`` this removed one false positive (a
+    hydroxymethyl C6-H) without losing true positives, but contacts made only
+    by exocyclic groups (C6 hydroxymethyl or methyl, N-acetyl methyl, sialic
+    acid side chain) are no longer reported.
+
+    Examples
+    --------
+    Default criteria (any sp3 C-H)::
+
+        >>> fp = plf.Fingerprint(["CHPi"])
+
+    Sugar ring C-H only::
+
+        >>> fp = plf.Fingerprint(
+        ...     ["CHPi"], parameters={"CHPi": {"ch": "[#6X4;R]-[#1]"}}
+        ... )
+
+    Both at the same time, by registering the ring-only variant as a new
+    interaction class::
+
+        >>> class CHPiRing(plf.interactions.CHPi):
+        ...     def __init__(self, **kwargs):
+        ...         super().__init__(ch="[#6X4;R]-[#1]", **kwargs)
+        >>> fp = plf.Fingerprint(["CHPi", "CHPiRing"])
+
     .. versionadded:: 2.2.3+glycan
     """
 

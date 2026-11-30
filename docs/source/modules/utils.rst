@@ -13,5 +13,8 @@ Helper functions
 .. automodule:: prolif.io.cif
     :members: cif_template_reader
 
+.. automodule:: prolif.io.glycan
+    :members: read_glycan_pdb, drop_attachment_interactions, GlycanAttachment, SACCHARIDE_RESNAMES
+
 .. automodule:: prolif.exceptions
     :members: OptionalException, FragmentedResidueError, trigger
