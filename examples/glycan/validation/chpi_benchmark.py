@@ -17,13 +17,13 @@ import warnings
 from pathlib import Path
 
 warnings.filterwarnings("ignore")
-import MDAnalysis as mda  # noqa: E402
-from openmm.app import PDBFile  # noqa: E402
-from pdbfixer import PDBFixer  # noqa: E402
-from rdkit import RDLogger  # noqa: E402
+import MDAnalysis as mda
+from openmm.app import PDBFile
+from pdbfixer import PDBFixer
+from rdkit import RDLogger
 
-import prolif as plf  # noqa: E402
-from prolif.io.glycan import read_glycan_pdb  # noqa: E402
+import prolif as plf
+from prolif.io.glycan import read_glycan_pdb
 
 RDLogger.DisableLog("rdApp.*")
 HERE = Path(__file__).parent
@@ -79,7 +79,9 @@ def protein(path: Path) -> plf.Molecule:
     with out.open("w") as fh:
         PDBFile.writeFile(fixer.topology, fixer.positions, fh, keepIds=True)
     u = mda.Universe(str(out))
-    u.add_TopologyAttr("bonds", [(b.atom1.index, b.atom2.index) for b in fixer.topology.bonds()])
+    u.add_TopologyAttr(
+        "bonds", [(b.atom1.index, b.atom2.index) for b in fixer.topology.bonds()]
+    )
     return plf.Molecule.from_mda(u.select_atoms("protein"))
 
 
@@ -102,11 +104,21 @@ def main() -> None:
                     rec["sites"].add(site)
                     rec["min_distance"] = min(rec["min_distance"], meta["distance"])
             entry[label] = {
-                k: {"sites": sorted(v["sites"]), "min_distance": round(v["min_distance"], 2)}
+                k: {
+                    "sites": sorted(v["sites"]),
+                    "min_distance": round(v["min_distance"], 2),
+                }
                 for k, v in sorted(hits.items())
             }
         results[code] = entry
-        print(code, "CHPi:", list(entry["CHPi"]), "| distance_only:", list(entry["distance_only"]), flush=True)
+        print(
+            code,
+            "CHPi:",
+            list(entry["CHPi"]),
+            "| distance_only:",
+            list(entry["distance_only"]),
+            flush=True,
+        )
     Path(sys.argv[1]).write_text(json.dumps(results, indent=1))
 
 

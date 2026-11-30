@@ -19,9 +19,9 @@ from collections import Counter
 from pathlib import Path
 
 warnings.filterwarnings("ignore")
-from rdkit import Chem, RDLogger  # noqa: E402
+from rdkit import Chem, RDLogger
 
-from prolif.io.glycan import SACCHARIDE_RESNAMES, read_glycan_pdb  # noqa: E402
+from prolif.io.glycan import SACCHARIDE_RESNAMES, read_glycan_pdb
 
 RDLogger.DisableLog("rdApp.*")
 HERE = Path(__file__).parent
@@ -37,7 +37,7 @@ def ccd(code: str) -> dict:
         url = f"https://files.rcsb.org/ligands/view/{code}.cif"
         try:
             path.write_bytes(urllib.request.urlopen(url, timeout=30).read())
-        except Exception:  # noqa: BLE001
+        except Exception:
             path.write_text("")
     text = path.read_text()
     ctype, bonds = "", {}
@@ -61,8 +61,14 @@ def ccd(code: str) -> dict:
                     "value_order"
                 ].upper()
                 break
-            a1, a2, vo = (cols.index(c) for c in ("atom_id_1", "atom_id_2", "value_order"))
-            while i < len(lines) and lines[i].strip() and not lines[i].startswith(("#", "_", "loop_")):
+            a1, a2, vo = (
+                cols.index(c) for c in ("atom_id_1", "atom_id_2", "value_order")
+            )
+            while (
+                i < len(lines)
+                and lines[i].strip()
+                and not lines[i].startswith(("#", "_", "loop_"))
+            ):
                 f = lines[i].split()
                 bonds[frozenset((f[a1].strip('"'), f[a2].strip('"')))] = f[vo].upper()
                 i += 1
@@ -79,16 +85,30 @@ def link_records(lines: list[str]):
     out = []
     for line in lines:
         if line.startswith("LINK  "):
-            a = (line[17:20].strip(), int(line[22:26]), line[21].strip(), line[12:16].strip())
-            b = (line[47:50].strip(), int(line[52:56]), line[51].strip(), line[42:46].strip())
+            a = (
+                line[17:20].strip(),
+                int(line[22:26]),
+                line[21].strip(),
+                line[12:16].strip(),
+            )
+            b = (
+                line[47:50].strip(),
+                int(line[52:56]),
+                line[51].strip(),
+                line[42:46].strip(),
+            )
             out.append((a, b))
     return out
 
 
 def atom_key(atom: Chem.Atom):
     ri = atom.GetPDBResidueInfo()
-    return (ri.GetResidueName().strip(), ri.GetResidueNumber(), ri.GetChainId().strip(),
-            ri.GetName().strip())
+    return (
+        ri.GetResidueName().strip(),
+        ri.GetResidueNumber(),
+        ri.GetChainId().strip(),
+        ri.GetName().strip(),
+    )
 
 
 def check(path: Path) -> dict:
@@ -110,7 +130,7 @@ def check(path: Path) -> dict:
     except ValueError as exc:
         res["status"] = f"no_glycan: {exc}" if sugars_ccd else "no_glycan_expected"
         return res
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         res["status"] = f"error: {type(exc).__name__}: {exc}"
         return res
     res["status"] = "ok"
@@ -128,8 +148,11 @@ def check(path: Path) -> dict:
         if ka[:3] != kb[:3]:
             continue
         ref = ccd(ka[0])["bonds"].get(frozenset((ka[3], kb[3])))
-        ours = {Chem.BondType.SINGLE: "SING", Chem.BondType.DOUBLE: "DOUB",
-                Chem.BondType.AROMATIC: "AROM"}.get(bond.GetBondType(), "OTHER")
+        ours = {
+            Chem.BondType.SINGLE: "SING",
+            Chem.BondType.DOUBLE: "DOUB",
+            Chem.BondType.AROMATIC: "AROM",
+        }.get(bond.GetBondType(), "OTHER")
         if ref is None:
             bo["not_in_ccd"] += 1
             continue
@@ -143,12 +166,18 @@ def check(path: Path) -> dict:
         # arbitrary (resonance)
         center = a if a.GetAtomicNum() != 8 else b
         oxy = b if center is a else a
-        term = [n for n in center.GetNeighbors() if n.GetAtomicNum() == 8 and n.GetDegree() == 1]
+        term = [
+            n
+            for n in center.GetNeighbors()
+            if n.GetAtomicNum() == 8 and n.GetDegree() == 1
+        ]
         if oxy.GetDegree() == 1 and len(term) >= 2:
             bo["resonance_equivalent"] += 1
             continue
         bo["mismatch"] += 1
-        mismatches.append(f"{ka[0]}{ka[1]}{ka[2]}:{ka[3]}-{kb[3]} ours={ours} ccd={ref}")
+        mismatches.append(
+            f"{ka[0]}{ka[1]}{ka[2]}:{ka[3]}-{kb[3]} ours={ours} ccd={ref}"
+        )
     res["bond_orders"] = dict(bo)
     res["bond_mismatches"] = mismatches[:20]
 
@@ -173,8 +202,20 @@ def check(path: Path) -> dict:
                 link_gp.add((g, p))
     res["glycosidic_links"] = {"total": gg_total, "bonded": gg_found}
     found = {
-        ((at.glycan_residue.name, at.glycan_residue.number, at.glycan_residue.chain, at.glycan_atom),
-         (at.protein_residue.name, at.protein_residue.number, at.protein_residue.chain, at.protein_atom))
+        (
+            (
+                at.glycan_residue.name,
+                at.glycan_residue.number,
+                at.glycan_residue.chain,
+                at.glycan_atom,
+            ),
+            (
+                at.protein_residue.name,
+                at.protein_residue.number,
+                at.protein_residue.chain,
+                at.protein_atom,
+            ),
+        )
         for at in attachments
     }
     res["attachments"] = {
@@ -189,7 +230,9 @@ def check(path: Path) -> dict:
 
 def main() -> None:
     sets = json.loads((HERE / "sets.json").read_text())
-    group = {p: "lectin" for p in sets["lectins"]} | {p: "glycoprotein" for p in sets["glycoproteins"]}
+    group = dict.fromkeys(sets["lectins"], "lectin") | dict.fromkeys(
+        sets["glycoproteins"], "glycoprotein"
+    )
     results = []
     for path in sorted((HERE / "pdb").glob("*.pdb")):
         r = check(path)
