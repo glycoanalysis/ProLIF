@@ -18,21 +18,20 @@ import operator
 import re
 import warnings
 from collections import defaultdict
-from collections.abc import Iterable
 from copy import deepcopy
 from html import escape
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, TextIO, Union, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TextIO, cast
 from uuid import uuid4
 
+import networkx as nx
 import numpy as np
-import pandas as pd
 from rdkit import Chem
 from rdkit.Chem import rdDepictor
 
 from prolif.exceptions import RunRequiredError
-from prolif.ifp import IFP
-from prolif.plotting.utils import grouped_interaction_colors, metadata_iterator
+from prolif.exports.to_networkx import build_graph, calculate_coordinates
+from prolif.plotting.utils import grouped_interaction_colors
 from prolif.residue import ResidueId
 from prolif.utils import requires
 
@@ -50,7 +49,6 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
     from prolif.fingerprint import Fingerprint
-    from prolif.ifp import IFP
 
 
 class LigNetwork:
@@ -58,9 +56,8 @@ class LigNetwork:
 
     Parameters
     ----------
-    df : pandas.DataFrame
-        Dataframe with a 4-level index (ligand, protein, interaction, atoms)
-        and ``weight`` and ``distance`` columns for values
+    graph : nx.MultiGraph
+        Interaction graph produced by :func:`~prolif.exports.to_networkx.build_graph`.
     lig_mol : rdkit.Chem.rdChem.Mol
         Ligand molecule
     use_coordinates : bool
@@ -79,8 +76,6 @@ class LigNetwork:
     carbon : float
         Size of the carbon atom dots on the depiction. Use `0` to hide the
         carbon dots
-    use_segid : bool
-        If ``True``, uses the segment ID as the chain identifier of residues.
 
     Attributes
     ----------
@@ -113,6 +108,9 @@ class LigNetwork:
     .. versionchanged:: 2.1.0
         Added the ``show_interaction_data`` argument and exposed the ``fontsize`` in
         ``display``.
+
+    .. versionchanged:: 3.0.0
+        Removed the ``use_segid`` parameter.
     """
 
     COLORS: ClassVar = {
@@ -190,6 +188,7 @@ class LigNetwork:
         "FaceToFace",
         "PiStacking",
         "PiCation",
+        "PiCH",
     ]
     _BRIDGED_INTERACTIONS: ClassVar[dict[str, str]] = {"WaterBridge": "water_residues"}
     _DISPLAYED_ATOM: ClassVar = {  # index 0 in indices tuple by default
@@ -207,7 +206,7 @@ class LigNetwork:
 
     def __init__(
         self,
-        df: pd.DataFrame,
+        graph: "nx.MultiGraph[int | str]",
         lig_mol: Chem.Mol,
         use_coordinates: bool = False,
         flatten_coordinates: bool = True,
@@ -215,15 +214,14 @@ class LigNetwork:
         molsize: int = 35,
         rotation: float = 0,
         carbon: float = 0.16,
-        use_segid: bool = False,
     ) -> None:
-        self.df = df
         self._ligand_resids = {
-            str(ResidueId.from_atom(atom, use_segid=use_segid))
-            for atom in lig_mol.GetAtoms()
+            str(ResidueId.from_atom(atom)) for atom in lig_mol.GetAtoms()
         }
         self._interacting_atoms: set[int] = {
-            atom for atoms in df.index.get_level_values("atoms") for atom in atoms
+            cast(int, u if isinstance(u, int) else v)
+            for u, v, d in graph.edges(data=True)
+            if d["edge_type"] == "interaction" and d["components"].startswith("ligand")
         }
         mol = deepcopy(lig_mol)
         if kekulize:
@@ -264,22 +262,35 @@ class LigNetwork:
         self._default_interaction_color = "#dbdbdb"
         self._non_single_bond_spacing = 0.06
         self._dash = [10]
-        self._edge_title_formatter = "{interaction}: {distance:.2f}Å"
+        self._edge_title_formatter = "{interaction}: {distance:.2f}\u00c5"
         self._edge_label_formatter = "{weight_pct:.0f}%"
-        # regroup interactions of the same color
-        temp = defaultdict(list)
-        interactions = set(df.index.get_level_values("interaction").unique())
+        # Regroup interactions sharing the same color so the legend shows
+        # a single combined label (e.g. "HBDonor/HBAcceptor") per color.
+        temp: defaultdict[str, list[str]] = defaultdict(list)
+        interactions: set[str] = {
+            d["interaction"]
+            for _, _, d in graph.edges(data=True)
+            if d.get("edge_type") == "interaction"
+        }
         for interaction in interactions:
             color = self.COLORS["interactions"].get(
                 interaction,
                 self._default_interaction_color,
             )
             temp[color].append(interaction)
-        self._interaction_types = {
+        self._interaction_types: dict[str, str] = {
             interaction: "/".join(interaction_group)
             for interaction_group in temp.values()
             for interaction in interaction_group
         }
+        # Update ligand node coords in graph with the (potentially rotated/2D) xyz
+        for atom in mol.GetAtoms():
+            idx = atom.GetIdx()
+            if graph.has_node(idx):
+                graph.nodes[idx]["x"] = float(self.xyz[idx, 0])
+                graph.nodes[idx]["y"] = float(self.xyz[idx, 1])
+                graph.nodes[idx]["z"] = float(self.xyz[idx, 2])
+        self._graph = calculate_coordinates(graph, mol, mol_scale=molsize)
         # ID for saving to PNG with JS
         self.uuid = uuid4().hex
         self._iframe: str | None = None
@@ -328,113 +339,28 @@ class LigNetwork:
         kwargs : object
             Other arguments passed to the :class:`LigNetwork` class
 
-
         .. versionchanged:: 2.0.0
             Added the ``display_all`` parameter.
+
+        .. versionchanged:: 3.0.0
+            Removed the ``use_segid`` parameter.
         """
         if not hasattr(fp, "ifp"):
             raise RunRequiredError(
                 "Please run the fingerprint analysis before attempting to display"
                 " results.",
             )
-        kwargs.setdefault("use_segid", fp.use_segid or False)
-        if kind == "frame":
-            df = cls._make_frame_df_from_fp(fp, frame=frame, display_all=display_all)
-            return cls(df, ligand_mol, **kwargs)
-        if kind == "aggregate":
-            df = cls._make_agg_df_from_fp(fp, threshold=threshold)
-            return cls(df, ligand_mol, **kwargs)
-        raise ValueError(f'{kind!r} must be "aggregate" or "frame"')
-
-    @classmethod
-    def _get_records(cls, ifp: "IFP", all_metadata: bool) -> list[dict[str, Any]]:
-        records = []
-        for (lig_resid, prot_resid), int_data in ifp.items():
-            for int_name, metadata_tuple in int_data.items():
-                is_bridged_interaction = cls._BRIDGED_INTERACTIONS.get(int_name, None)
-                for metadata in metadata_iterator(metadata_tuple, all_metadata):
-                    if is_bridged_interaction:
-                        distances = [d for d in metadata if d.startswith("distance_")]
-                        for distlabel in distances:
-                            _, src, dest = distlabel.split("_")
-                            if src == "ligand":
-                                components = "ligand_water"
-                                src = str(lig_resid)
-                                atoms = metadata["parent_indices"]["ligand"]
-                            elif dest == "protein":
-                                components = "water_protein"
-                                dest = str(prot_resid)
-                                atoms = ()
-                            else:
-                                components = "water_water"
-                                atoms = ()
-                            records.append(
-                                {
-                                    "ligand": src,
-                                    "protein": dest,
-                                    "interaction": int_name,
-                                    "components": components,
-                                    "atoms": atoms,
-                                    "distance": metadata[distlabel],
-                                }
-                            )
-                    else:
-                        records.append(
-                            {
-                                "ligand": str(lig_resid),
-                                "protein": str(prot_resid),
-                                "interaction": int_name,
-                                "components": "ligand_protein",
-                                "atoms": metadata["parent_indices"]["ligand"],
-                                "distance": metadata.get("distance", 0),
-                            }
-                        )
-        return records
-
-    @classmethod
-    def _make_agg_df_from_fp(
-        cls, fp: "Fingerprint", threshold: float = 0.3
-    ) -> pd.DataFrame:
-        data = []
-        for ifp in fp.ifp.values():
-            data.extend(cls._get_records(ifp, all_metadata=False))
-        df = pd.DataFrame(data)
-        # add weight for each atoms, and average distance
-        df["weight"] = 1
-        df = df.groupby(["ligand", "protein", "interaction", "atoms"]).agg(
-            weight=("weight", "sum"),
-            distance=("distance", "mean"),
-            components=("components", "first"),
+        molsize = kwargs.get("molsize", 35)
+        graph = build_graph(
+            fp,
+            ligand_mol,
+            kind=kind,
+            frame=frame,
+            display_all=display_all,
+            threshold=threshold,
+            mol_scale=molsize,
         )
-        df["weight"] /= len(fp.ifp)
-        # merge different ligand atoms of the same residue/interaction group before
-        # applying the threshold
-        df = df.join(
-            df.groupby(level=["ligand", "protein", "interaction"]).agg(
-                weight_total=("weight", "sum"),
-            ),
-        )
-        # threshold and keep most occuring ligand atom
-        return (
-            df[df["weight_total"] >= threshold]
-            .drop(columns="weight_total")
-            .sort_values("weight", ascending=False)
-            .groupby(level=["ligand", "protein", "interaction"])
-            .head(1)
-            .sort_index()
-        )
-
-    @classmethod
-    def _make_frame_df_from_fp(
-        cls, fp: "Fingerprint", frame: int = 0, display_all: bool = False
-    ) -> pd.DataFrame:
-        ifp = fp.ifp[frame]
-        data = cls._get_records(ifp, all_metadata=display_all)
-        df = pd.DataFrame(data)
-        df["weight"] = 1
-        return df.set_index(["ligand", "protein", "interaction", "atoms"]).reindex(
-            columns=["weight", "distance", "components"],
-        )
+        return cls(graph, ligand_mol, **kwargs)
 
     def _make_carbon(self) -> dict[str, Any]:
         return deepcopy(self._carbon)
@@ -560,70 +486,81 @@ class LigNetwork:
             )
 
     def _make_interactions(self, mass: int = 2) -> None:
-        """Prepare lig-prot interactions"""
-        restypes: dict[str, str | None] = {}
-        prot_and_waters: set[str] = (
-            set(self.df.index.get_level_values("protein"))
-            .union(self.df.index.get_level_values("ligand"))
-            .difference(self._ligand_resids)
-        )
-        for prot_res in prot_and_waters:
-            resname = ResidueId.from_string(prot_res).name
-            restype = self.RESIDUE_TYPES.get(resname)
-            restypes[prot_res] = restype
-            color = self.COLORS["residues"].get(restype, self._default_residue_color)
-            node = {
-                "id": prot_res,
-                "label": prot_res,
-                "color": color,
-                "font": {"color": self._FONTCOLORS.get(restype, "black")},
-                "shape": "box",
-                "borderWidth": 0,
-                "physics": True,
-                "mass": mass,
-                "group": "protein",
-                "residue_type": restype,
-            }
-            self._nodes[prot_res] = node
-        for (lig_res, prot_res, interaction, lig_indices), (
-            weight,
-            distance,
-            components,
-        ) in cast(
-            Iterable[
-                tuple[tuple[str, str, str, tuple[int, ...]], tuple[float, float, str]]
-            ],
-            self.df.iterrows(),
-        ):
+        """Prepare lig-prot interactions by traversing the NetworkX graph."""
+        # 1. Add protein/water nodes
+        for node, d in self._graph.nodes(data=True):
+            if d["node_type"] in {"protein", "water"}:
+                resname = ResidueId.from_string(cast(str, node)).name
+                restype = self.RESIDUE_TYPES.get(resname)
+                color = self.COLORS["residues"].get(
+                    restype, self._default_residue_color
+                )
+                self._nodes[node] = {
+                    "id": node,
+                    "label": node,
+                    "color": color,
+                    "font": {"color": self._FONTCOLORS.get(restype, "black")},
+                    "shape": "box",
+                    "borderWidth": 0,
+                    "physics": False,
+                    "mass": mass,
+                    "group": d["node_type"],
+                    "residue_type": restype,
+                    "x": d["x"],
+                    "y": d["y"],
+                }
+
+        # 2. Add interaction edges
+        seen_interactions: set[tuple[str, str, str, str, tuple[int, ...]]] = set()
+        for u, v, d in self._graph.edges(data=True):
+            if d["edge_type"] != "interaction":
+                continue
+
+            # Identify residues to deduplicate multi-atom edges into one logical
+            # interaction
+            # For ligand components, u is an atom idx, for others it's a residue string
+            source_res: str = self._graph.nodes[u].get("ligand", u)
+            interaction: str = d["interaction"]
+            components: str = d["components"]
+            atoms: tuple[int, ...] = d["atoms"]
+            # Deduplicate by (source_res, target_node, interaction, components, atoms)
+            # This ensures we only draw one vis.js edge per record
+            key = (source_res, cast(str, v), interaction, components, atoms)
+            if key in seen_interactions:
+                continue
+            seen_interactions.add(key)
+
             if components.startswith("ligand"):
                 if interaction in self._LIG_PI_INTERACTIONS:
-                    centroid = self._get_ring_centroid(lig_indices)
-                    origin = f"centroid({lig_res}, {prot_res}, {interaction})"
-                    self._nodes[origin] = {
-                        "id": origin,
-                        "x": centroid[0],
-                        "y": centroid[1],
-                        "shape": "text",
-                        "label": " ",
-                        "fixed": True,
-                        "physics": False,
-                        "group": "ligand",
-                    }
+                    centroid = self._get_ring_centroid(atoms)
+                    origin = f"centroid({source_res}, {v}, {interaction})"
+                    if origin not in self._nodes:
+                        self._nodes[origin] = {
+                            "id": origin,
+                            "x": centroid[0],
+                            "y": centroid[1],
+                            "shape": "text",
+                            "label": " ",
+                            "fixed": True,
+                            "physics": False,
+                            "group": "ligand",
+                        }
                 else:
                     i = self._DISPLAYED_ATOM.get(interaction, 0)
-                    origin = lig_indices[i]
+                    origin = atoms[i]
             else:
                 # water-water or water-protein
-                origin = lig_res
+                origin = cast(str, u)
+
             int_data = {
                 "interaction": interaction,
-                "distance": distance,
-                "weight": weight,
-                "weight_pct": weight * 100,
+                "distance": d["distance"],
+                "weight": d["weight"],
+                "weight_pct": d["weight"] * 100,
             }
             edge = {
                 "from": origin,
-                "to": prot_res,
+                "to": v,
                 "title": self._edge_title_formatter.format_map(int_data),
                 "interaction_type": self._interaction_types.get(
                     interaction,
@@ -635,7 +572,7 @@ class LigNetwork:
                 ),
                 "smooth": {"type": "cubicBezier", "roundness": 0.2},
                 "dashes": [10],
-                "width": weight * self._max_interaction_width,
+                "width": d["weight"] * self._max_interaction_width,
                 "group": "interaction",
                 "components": components,
             }
@@ -703,12 +640,7 @@ class LigNetwork:
             "nodes": {
                 "font": {"size": fontsize},
             },
-            "physics": {
-                "barnesHut": {
-                    "avoidOverlap": self._avoidOverlap,
-                    "springConstant": self._springConstant,
-                },
-            },
+            "physics": False,
         }
         options.update(self.options)
 
@@ -812,7 +744,7 @@ class LigNetwork:
         )
         return self
 
-    def save(self, fp: Union[str, Path, "TextIO"], **kwargs: Any) -> None:
+    def save(self, fp: "str | Path | TextIO", **kwargs: Any) -> None:
         """Save the network to an HTML file
 
         Parameters
