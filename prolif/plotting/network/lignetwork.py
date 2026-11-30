@@ -190,6 +190,7 @@ class LigNetwork:
         "FaceToFace",
         "PiStacking",
         "PiCation",
+        "PiCH",
     ]
     _BRIDGED_INTERACTIONS: ClassVar[dict[str, str]] = {"WaterBridge": "water_residues"}
     _DISPLAYED_ATOM: ClassVar = {  # index 0 in indices tuple by default

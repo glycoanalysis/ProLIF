@@ -123,8 +123,8 @@ class Complex3D:
         "EdgeToFace",
         "FaceToFace",
     }
-    LIGAND_RING_INTERACTIONS: ClassVar[set[str]] = {*RING_SYSTEMS, "PiCation"}
-    PROTEIN_RING_INTERACTIONS: ClassVar[set[str]] = {*RING_SYSTEMS, "CationPi"}
+    LIGAND_RING_INTERACTIONS: ClassVar[set[str]] = {*RING_SYSTEMS, "PiCation", "PiCH"}
+    PROTEIN_RING_INTERACTIONS: ClassVar[set[str]] = {*RING_SYSTEMS, "CationPi", "CHPi"}
     BRIDGED_INTERACTIONS: ClassVar[dict[str, str]] = {"WaterBridge": "water"}
     RESIDUE_HOVER_CALLBACK: ClassVar[str] = """
     function(atom,viewer) {

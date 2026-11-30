@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "Anionic",
+    "CHPi",
     "CationPi",
     "Cationic",
     "EdgeToFace",
@@ -52,6 +53,7 @@ __all__ = [
     "ImplicitHBDonor",
     "MetalAcceptor",
     "MetalDonor",
+    "PiCH",
     "PiCation",
     "PiStacking",
     "VdWContact",
@@ -331,6 +333,102 @@ class CationPi(Interaction):
 PiCation = CationPi.invert_role(
     "PiCation",
     "Cation-Pi interaction between a ligand (aromatic ring) and a residue (cation)",
+)
+
+
+class CHPi(Interaction):
+    """CH-Pi interaction between a ligand (aliphatic C-H) and a residue (aromatic ring)
+
+    Mostly relevant for carbohydrate-aromatic stacking (e.g. galactose on Trp in
+    galectins), where the sugar ring C-H groups point towards the aromatic face.
+    The default geometric criteria follow Hudson *et al.* (2015)
+    https://doi.org/10.1021/jacs.5b08424:
+
+    - distance between the carbon and the ring centroid below ``distance``,
+    - angle C-H...centroid within ``chpi_angle`` (the H points towards the ring),
+    - angle between the ring normal and the centroid->carbon vector within
+      ``normal_angle`` (the carbon sits above the ring face rather than on its
+      edge).
+
+    Explicit hydrogens are required on the ligand. Unlike hydroxyl hydrogens, the
+    positions of aliphatic hydrogens are fully determined by the heavy atoms, so
+    hydrogens added with ``Chem.AddHs(mol, addCoords=True)`` are reliable here.
+
+    Parameters
+    ----------
+    ch : str
+        SMARTS for the C-H group. The first atom must be the carbon and the second
+        the hydrogen. Defaults to any sp3 carbon bonded to a hydrogen.
+    pi_ring : tuple
+        SMARTS for aromatic rings (5 and 6 membered rings only)
+    distance : float
+        Cutoff distance between the carbon and the ring centroid
+    chpi_angle : tuple
+        Min and max values for the C-H...centroid angle, in degrees
+    normal_angle : tuple
+        Min and max values for the angle between the ring normal and the
+        centroid->carbon vector, in degrees
+
+    Notes
+    -----
+    The metadata contains ``distance`` (C...centroid), ``h_distance``
+    (H...centroid), ``chpi_angle`` and ``normal_angle``. The ligand indices are
+    ``(C, H)`` and the protein indices are the ring atoms.
+
+    .. versionadded:: 2.2.3+glycan
+    """
+
+    def __init__(
+        self,
+        ch: str = "[#6X4]-[#1]",
+        pi_ring: tuple[str, ...] = (PiR6, PiR5),
+        distance: float = 4.5,
+        chpi_angle: "Angles" = (120, 180),
+        normal_angle: "Angles" = (0, 40),
+    ) -> None:
+        self.ch = MolFromSmarts(ch)
+        self.pi_ring = [MolFromSmarts(s) for s in pi_ring]
+        self.distance = distance
+        self.chpi_angle = tuple(radians(i) for i in chpi_angle)
+        self.normal_angle = tuple(radians(i) for i in normal_angle)
+
+    def detect(self, ch: "Residue", pi: "Residue") -> Iterator["InteractionMetadata"]:
+        ch_matches = ch.GetSubstructMatches(self.ch)
+        if not ch_matches:
+            return
+        for pi_ring in self.pi_ring:
+            for pi_match in pi.GetSubstructMatches(pi_ring):
+                pi_coords = pi.xyz[list(pi_match)]
+                centroid = Geometry.Point3D(*get_centroid(pi_coords))
+                normal = get_ring_normal_vector(centroid, pi_coords)
+                for ch_match in ch_matches:
+                    c = Geometry.Point3D(*ch.xyz[ch_match[0]])
+                    dist = c.Distance(centroid)
+                    if dist > self.distance:
+                        continue
+                    h = Geometry.Point3D(*ch.xyz[ch_match[1]])
+                    # C-H...centroid angle, vertex at H
+                    chpi = h.DirectionVector(c).AngleTo(h.DirectionVector(centroid))
+                    if not angle_between_limits(chpi, *self.chpi_angle):
+                        continue
+                    offset = normal.AngleTo(centroid.DirectionVector(c))
+                    if not angle_between_limits(offset, *self.normal_angle, ring=True):
+                        continue
+                    yield self.metadata(
+                        ch,
+                        pi,
+                        ch_match,
+                        pi_match,
+                        distance=dist,
+                        h_distance=h.Distance(centroid),
+                        chpi_angle=degrees(chpi),
+                        normal_angle=degrees(offset),
+                    )
+
+
+PiCH = CHPi.invert_role(
+    "PiCH",
+    "CH-Pi interaction between a ligand (aromatic ring) and a residue (aliphatic C-H)",
 )
 
 
