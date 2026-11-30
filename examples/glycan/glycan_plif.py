@@ -15,12 +15,12 @@ from pathlib import Path
 
 warnings.filterwarnings("ignore")
 
-import MDAnalysis as mda  # noqa: E402
-from openmm.app import PDBFile  # noqa: E402
-from pdbfixer import PDBFixer  # noqa: E402
+import MDAnalysis as mda
+from openmm.app import PDBFile
+from pdbfixer import PDBFixer
 
-import prolif as plf  # noqa: E402
-from prolif.io.glycan import drop_attachment_interactions, read_glycan_pdb  # noqa: E402
+import prolif as plf
+from prolif.io.glycan import drop_attachment_interactions, read_glycan_pdb
 
 INTERACTIONS = [
     "CHPi",
@@ -65,9 +65,25 @@ def main() -> None:
     print(f"glycan: {glycan.n_residues} residues, {len(attachments)} attachment(s)")
     with (args.outdir / "attachments.tsv").open("w", newline="") as fh:
         w = csv.writer(fh, delimiter="\t")
-        w.writerow(["glycan_residue", "glycan_atom", "protein_residue", "protein_atom", "distance"])
+        w.writerow(
+            [
+                "glycan_residue",
+                "glycan_atom",
+                "protein_residue",
+                "protein_atom",
+                "distance",
+            ]
+        )
         for a in attachments:
-            w.writerow([a.glycan_residue, a.glycan_atom, a.protein_residue, a.protein_atom, f"{a.distance:.2f}"])
+            w.writerow(
+                [
+                    a.glycan_residue,
+                    a.glycan_atom,
+                    a.protein_residue,
+                    a.protein_atom,
+                    f"{a.distance:.2f}",
+                ]
+            )
 
     rec, bonds = protein_with_h(args.pdb, args.outdir / "receptor_h.pdb")
     u = mda.Universe(str(rec))
@@ -87,14 +103,26 @@ def main() -> None:
     for (lres, pres), data in ifp.items():
         for name, hits in data.items():
             best = min(hits, key=lambda h: h["distance"])
-            rows.append([str(lres), str(pres), name, len(hits), f"{best['distance']:.2f}"])
+            rows.append(
+                [str(lres), str(pres), name, len(hits), f"{best['distance']:.2f}"]
+            )
     rows.sort(key=lambda r: (r[0], r[1], r[2]))
     with (args.outdir / "interactions.tsv").open("w", newline="") as fh:
         w = csv.writer(fh, delimiter="\t")
-        w.writerow(["glycan_residue", "protein_residue", "interaction", "count", "min_distance"])
+        w.writerow(
+            [
+                "glycan_residue",
+                "protein_residue",
+                "interaction",
+                "count",
+                "min_distance",
+            ]
+        )
         w.writerows(rows)
     n_kept = sum(len(v) for v in ifp.values())
-    print(f"interaction types (residue pairs x type): {n_all} -> {n_kept} after dropping attachment contacts")
+    print(
+        f"interaction types (residue pairs x type): {n_all} -> {n_kept} after dropping attachment contacts"
+    )
     for r in rows:
         print("\t".join(map(str, r)))
 

@@ -84,7 +84,7 @@ def _benzene_and_methane(offset: tuple[float, float, float], flip: bool = False)
     if s > 1e-8:
         vx = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
         rot = np.eye(3) + vx + vx @ vx * ((1 - c) / s**2)
-        pos = pos @ rot.T
+        pos @= rot.T
     pos += np.array(offset)
     for i, p in enumerate(pos):
         mconf.SetAtomPosition(i, Point3D(*p))
