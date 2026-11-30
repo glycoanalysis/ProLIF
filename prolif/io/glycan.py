@@ -185,7 +185,9 @@ def _read_lines(pdb: str | PathLike[str]) -> list[str]:
 
 
 def _resid(line: str) -> ResidueId:
-    return ResidueId(line[17:20].strip(), int(line[22:26]), line[21].strip() or None)
+    return ResidueId(
+        name=line[17:20].strip(), number=int(line[22:26]), chain=line[21].strip()
+    )
 
 
 def _xyz(line: str) -> tuple[float, float, float]:
@@ -222,7 +224,7 @@ def _is_planar(mol: Chem.Mol, atom: Chem.Atom, tolerance: float = 0.2) -> bool:
     return bool(abs(np.dot(center - nbrs[0], normal / norm)) < tolerance)
 
 
-def _perceive_bond_orders(mol: Chem.RWMol, charged: bool) -> None:  # noqa: PLR0912
+def _perceive_bond_orders(mol: Chem.RWMol, charged: bool) -> None:
     """Assigns double bonds and charges of a saccharide heavy-atom graph in place.
 
     Every bond is expected to be single on input.
@@ -279,7 +281,7 @@ def _perceive_bond_orders(mol: Chem.RWMol, charged: bool) -> None:  # noqa: PLR0
                 atom.SetFormalCharge(1)
 
 
-def read_glycan_pdb(  # noqa: PLR0912
+def read_glycan_pdb(
     pdb: str | PathLike[str],
     chains: "Iterable[str] | None" = None,
     resnames: "Iterable[str] | None" = None,
@@ -455,5 +457,13 @@ def drop_attachment_interactions(
     attachments : list of GlycanAttachment
         As returned by :func:`read_glycan_pdb`.
     """
-    pairs = {(a.glycan_residue, a.protein_residue) for a in attachments}
-    return type(ifp)({k: v for k, v in ifp.items() if k not in pairs})
+
+    def key(resid: ResidueId) -> tuple[str, int, str]:
+        # the segment depends on how each molecule was built (RDKit, MDAnalysis),
+        # so residues are matched on name, number and chain only
+        return (resid.name, resid.number, resid.chain)
+
+    pairs = {(key(a.glycan_residue), key(a.protein_residue)) for a in attachments}
+    return type(ifp)(
+        {k: v for k, v in ifp.items() if (key(k[0]), key(k[1])) not in pairs}
+    )

@@ -145,7 +145,10 @@ def glycan():
 class TestReadGlycanPdb:
     def test_residues(self, glycan) -> None:
         mol, _ = glycan
-        assert [str(r) for r in mol.residues] == ["NAG1.D", "NAG2.D"]
+        assert [(r.name, r.number, r.chain) for r in mol.residues] == [
+            ("NAG", 1, "D"),
+            ("NAG", 2, "D"),
+        ]
 
     def test_chemistry(self, glycan) -> None:
         mol, _ = glycan
@@ -173,12 +176,12 @@ class TestReadGlycanPdb:
         mol, attachments = glycan
         assert len(attachments) == 1
         att = attachments[0]
-        assert att.glycan_residue == ResidueId("NAG", 1, "D")
+        assert att.glycan_residue == ResidueId("NAG", 1, chain="D")
         assert att.glycan_atom == "C1"
-        assert att.protein_residue == ResidueId("ASN", 234, "A")
+        assert att.protein_residue == ResidueId("ASN", 234, chain="A")
         assert att.protein_atom == "ND2"
         assert att.distance == pytest.approx(1.51, abs=0.01)
-        assert "ASN234.A:ND2" in str(att)
+        assert f"{att.protein_residue}:ND2" in str(att)
         # anomeric carbon: O5, C2, its own H and the capping H on the ND2 side
         conf = mol.GetConformer()
         c1 = next(
@@ -232,10 +235,13 @@ class TestReadGlycanPdb:
 
 
 def test_drop_attachment_interactions() -> None:
-    nag = ResidueId("NAG", 1, "D")
-    asn = ResidueId("ASN", 234, "A")
-    trp = ResidueId("TRP", 10, "A")
+    nag = ResidueId("NAG", 1, chain="D")
+    asn = ResidueId("ASN", 234, chain="A")
+    trp = ResidueId("TRP", 10, chain="A")
     att = GlycanAttachment(nag, "C1", asn, "ND2", 1.5)
     ifp = {(nag, asn): {"HBDonor": ()}, (nag, trp): {"CHPi": ()}}
     out = drop_attachment_interactions(ifp, [att])
     assert list(out) == [(nag, trp)]
+    # residues are matched regardless of their segment number
+    ifp = {(ResidueId("NAG", 1, 0, "D"), ResidueId("ASN", 234, 3, "A")): {}}
+    assert drop_attachment_interactions(ifp, [att]) == {}
