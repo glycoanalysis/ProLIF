@@ -1,8 +1,8 @@
 """
-Reading glycans from PDB files --- :mod:`prolif.io.glycan`
-==========================================================
+Reading glycans from PDB and PDBx/mmCIF files --- :mod:`prolif.io.glycan`
+=========================================================================
 
-Glycans in PDB files come without hydrogens and without bond orders, and
+Glycans in PDB and mmCIF files come without hydrogens and without bond orders, and
 N-/O-linked glycans are covalently bonded to the protein. This module builds a
 :class:`~prolif.molecule.Molecule` for the glycan part of a structure that can be
 used directly as the ligand of a :class:`~prolif.fingerprint.Fingerprint`:
@@ -31,9 +31,10 @@ Example
 
     import MDAnalysis as mda
     import prolif as plf
-    from prolif.io.glycan import read_glycan_pdb, drop_attachment_interactions
+    from prolif.io.glycan import read_glycan, drop_attachment_interactions
 
-    glycan, attachments = read_glycan_pdb("1kjl.pdb", chains=["B"])
+    # PDB or mmCIF (.cif / .cif.gz), chosen from the extension
+    glycan, attachments = read_glycan("1kjl.cif.gz", chains=["B"])
     protein = plf.Molecule.from_mda(mda.Universe("1kjl_protein_h.pdb"))
     fp = plf.Fingerprint(["CHPi", "ImplicitHBDonor", "ImplicitHBAcceptor"])
     fp.run_from_iterable([glycan], protein)
@@ -42,6 +43,8 @@ Example
 .. versionadded:: 2.2.3+glycan
 """
 
+import gzip
+import re
 import string
 from dataclasses import dataclass
 from os import PathLike
@@ -50,6 +53,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from rdkit import Chem
+from rdkit.Geometry import Point3D
 
 from prolif.io._saccharide_codes import CCD_SACCHARIDE_CODES
 from prolif.molecule import Molecule
@@ -62,6 +66,8 @@ __all__ = [
     "SACCHARIDE_RESNAMES",
     "GlycanAttachment",
     "drop_attachment_interactions",
+    "read_glycan",
+    "read_glycan_cif",
     "read_glycan_pdb",
 ]
 
@@ -201,28 +207,234 @@ class GlycanAttachment:
         )
 
 
-def _read_lines(pdb: str | PathLike[str]) -> list[str]:
-    text = str(pdb)
-    if "\n" not in text and Path(text).exists():
-        text = Path(text).read_text()
-    return text.splitlines()
+@dataclass(frozen=True)
+class _AtomRecord:
+    """One heavy atom of the input structure, independent of the file format."""
+
+    hetatm: bool
+    name: str  # stripped atom name, e.g. "C1"
+    pdb_name: str  # 4-character name as in a PDB file, e.g. " C1 "
+    altloc: str  # "" when the atom has no alternate location
+    resname: str
+    chain: str
+    resnum: int
+    icode: str
+    xyz: tuple[float, float, float]
+    element: str  # capitalized, e.g. "C", "Fe"
+
+    @property
+    def residue_key(self) -> tuple[str, int, str]:
+        return (self.chain, self.resnum, self.icode)
+
+    @property
+    def resid(self) -> ResidueId:
+        return ResidueId(name=self.resname, number=self.resnum, chain=self.chain)
 
 
-def _resid(line: str) -> ResidueId:
-    return ResidueId(
-        name=line[17:20].strip(), number=int(line[22:26]), chain=line[21].strip()
-    )
+def _read_text(source: str | PathLike[str]) -> str:
+    """Content of a file (optionally gzip-compressed), or the input string itself
+    if it already is the content of a file."""
+    text = str(source)
+    if "\n" in text:
+        return text
+    path = Path(text)
+    if path.suffix == ".gz":
+        with gzip.open(path, "rt") as fh:
+            return fh.read()
+    return path.read_text()
 
 
-def _xyz(line: str) -> tuple[float, float, float]:
-    return float(line[30:38]), float(line[38:46]), float(line[46:54])
+def _pdb_name(name: str, element: str) -> str:
+    if len(name) >= 4 or len(element) == 2:
+        return f"{name:<4}"[:4]
+    return f" {name:<3}"
 
 
-def _element(line: str) -> str:
-    elem = line[76:78].strip()
-    if not elem:
-        elem = line[12:14].strip().lstrip(string.digits)[:1]
-    return elem.capitalize()
+def _element_from_name(name: str) -> str:
+    return name.strip().lstrip(string.digits)[:1].capitalize()
+
+
+def _atoms_from_pdb(text: str) -> list[_AtomRecord]:
+    """Heavy atoms of the first model of a PDB file."""
+    atoms = []
+    for raw in text.splitlines():
+        if raw.startswith("ENDMDL"):
+            break
+        if not raw.startswith(("ATOM  ", "HETATM")):
+            continue
+        line = f"{raw:<80}"
+        element = line[76:78].strip().capitalize() or _element_from_name(line[12:16])
+        if element in {"H", "D"}:
+            continue
+        atoms.append(
+            _AtomRecord(
+                hetatm=line.startswith("HETATM"),
+                name=line[12:16].strip(),
+                pdb_name=line[12:16],
+                altloc=line[16].strip(),
+                resname=line[17:20].strip(),
+                chain=line[21].strip(),
+                resnum=int(line[22:26]),
+                icode=line[26].strip(),
+                xyz=(float(line[30:38]), float(line[38:46]), float(line[46:54])),
+                element=element,
+            )
+        )
+    return atoms
+
+
+_CIF_TOKEN = re.compile(r"'(.*?)'(?=\s|$)|\"(.*?)\"(?=\s|$)|(\S+)")
+
+
+def _cif_loop(text: str, category: str) -> tuple[list[str], list[list[str]]]:
+    """Column names and rows of a ``loop_`` category of an mmCIF file."""
+    lines = text.splitlines()
+    prefix = f"{category}."
+    i = 0
+    while i < len(lines):
+        if (
+            lines[i].strip() == "loop_"
+            and i + 1 < len(lines)
+            and lines[i + 1].startswith(prefix)
+        ):
+            break
+        i += 1
+    else:
+        raise ValueError(f"No {category} loop found in the mmCIF input")
+    i += 1
+    columns = []
+    while i < len(lines) and lines[i].startswith(prefix):
+        columns.append(lines[i].split()[0][len(prefix) :])
+        i += 1
+    tokens: list[str] = []
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith(("_", "loop_", "#", "data_")):
+            break
+        if not line.strip():
+            i += 1
+            continue
+        if line.startswith(";"):  # multi-line text field
+            field = [line[1:]]
+            i += 1
+            while i < len(lines) and not lines[i].startswith(";"):
+                field.append(lines[i])
+                i += 1
+            tokens.append("\n".join(field).strip())
+            i += 1
+            continue
+        tokens.extend(
+            next(g for g in m.groups() if g is not None)
+            for m in _CIF_TOKEN.finditer(line)
+        )
+        i += 1
+    n = len(columns)
+    return columns, [tokens[k : k + n] for k in range(0, len(tokens) - n + 1, n)]
+
+
+def _atoms_from_cif(text: str) -> list[_AtomRecord]:
+    """Heavy atoms of the first model of a PDBx/mmCIF file.
+
+    Author chain IDs and residue numbers (``auth_asym_id``, ``auth_seq_id``) are
+    used, as in PDB-format files.
+    """
+    columns, rows = _cif_loop(text, "_atom_site")
+    col = {c: k for k, c in enumerate(columns)}
+
+    def get(row: list[str], *names: str) -> str:
+        for name in names:
+            k = col.get(name)
+            if k is not None and row[k] not in {"?", "."}:
+                return row[k]
+        return ""
+
+    atoms = []
+    first_model = None
+    for row in rows:
+        model = get(row, "pdbx_PDB_model_num")
+        if first_model is None:
+            first_model = model
+        elif model != first_model:
+            break
+        name = get(row, "auth_atom_id", "label_atom_id")
+        element = get(row, "type_symbol").capitalize() or _element_from_name(name)
+        if element in {"H", "D"}:
+            continue
+        atoms.append(
+            _AtomRecord(
+                hetatm=get(row, "group_PDB") == "HETATM",
+                name=name,
+                pdb_name=_pdb_name(name, element),
+                altloc=get(row, "label_alt_id"),
+                resname=get(row, "auth_comp_id", "label_comp_id"),
+                chain=get(row, "auth_asym_id", "label_asym_id"),
+                resnum=int(get(row, "auth_seq_id", "label_seq_id") or 0),
+                icode=get(row, "pdbx_PDB_ins_code"),
+                xyz=(
+                    float(get(row, "Cartn_x")),
+                    float(get(row, "Cartn_y")),
+                    float(get(row, "Cartn_z")),
+                ),
+                element=element,
+            )
+        )
+    return atoms
+
+
+def _build_mol(atoms: list[_AtomRecord], tolerance: float = 0.45) -> Chem.RWMol:
+    """Heavy-atom molecule with residue information and single bonds between
+    atoms closer than the sum of their covalent radii plus ``tolerance`` (same
+    rule as RDKit's proximity bonding for PDB files)."""
+    pt = Chem.GetPeriodicTable()
+    mol = Chem.RWMol()
+    conf = Chem.Conformer(len(atoms))
+    radii = []
+    for k, rec in enumerate(atoms):
+        try:
+            anum = pt.GetAtomicNumber(rec.element)
+        except RuntimeError:  # pragma: no cover
+            anum = 0
+        atom = Chem.Atom(anum)
+        atom.SetMonomerInfo(
+            Chem.AtomPDBResidueInfo(
+                rec.pdb_name,
+                serialNumber=k + 1,
+                residueName=rec.resname,
+                residueNumber=rec.resnum,
+                chainId=rec.chain,
+                insertionCode=rec.icode,
+                isHeteroAtom=rec.hetatm,
+            )
+        )
+        mol.AddAtom(atom)
+        conf.SetAtomPosition(k, Point3D(*rec.xyz))
+        radii.append(pt.GetRcovalent(anum) if anum else 0.0)
+    mol.AddConformer(conf, assignId=True)
+    xyz = np.array([rec.xyz for rec in atoms])
+    radii_arr = np.array(radii)
+    # cell list to avoid an all-pairs distance matrix on large glycoproteins
+    cell = 2 * float(radii_arr.max(initial=0.0)) + tolerance
+    keys = np.floor(xyz / cell).astype(int)
+    cells: dict[tuple[int, int, int], list[int]] = {}
+    for k, key in enumerate(map(tuple, keys)):
+        cells.setdefault(key, []).append(k)
+    offsets = [(i, j, k) for i in (-1, 0, 1) for j in (-1, 0, 1) for k in (-1, 0, 1)]
+    for key, members in cells.items():
+        neighbors = [
+            m
+            for off in offsets
+            for m in cells.get((key[0] + off[0], key[1] + off[1], key[2] + off[2]), ())
+        ]
+        nb = np.array(neighbors)
+        for a in members:
+            cand = nb[nb > a]
+            if not len(cand):
+                continue
+            d = np.linalg.norm(xyz[cand] - xyz[a], axis=1)
+            limit = radii_arr[cand] + radii_arr[a] + tolerance
+            for b in cand[(d < limit) & (d > 0.4)]:
+                mol.AddBond(a, int(b), Chem.BondType.SINGLE)
+    return mol
 
 
 def _distance(mol: Chem.Mol, a: Chem.Atom, b: Chem.Atom) -> float:
@@ -390,7 +602,8 @@ def read_glycan_pdb(
     Parameters
     ----------
     pdb : str or PathLike
-        Path to a PDB file, or the content of a PDB file.
+        Path to a PDB file (optionally gzip-compressed, ``.pdb.gz``), or the
+        content of a PDB file.
     chains : list of str, optional
         Only keep glycan residues from these chains.
     resnames : list of str, optional
@@ -424,106 +637,195 @@ def read_glycan_pdb(
     ------
     ValueError
         If no glycan residue is found.
+
+    See Also
+    --------
+    read_glycan_cif : same for PDBx/mmCIF files
+    read_glycan : picks the reader from the file extension
     """
+    return _read_glycan(
+        _atoms_from_pdb(_read_text(pdb)),
+        chains=chains,
+        resnames=resnames,
+        charged=charged,
+        attachment_cutoff=attachment_cutoff,
+        altloc=altloc,
+        bond_tolerance=bond_tolerance,
+    )
+
+
+def read_glycan_cif(
+    cif: str | PathLike[str],
+    chains: "Iterable[str] | None" = None,
+    resnames: "Iterable[str] | None" = None,
+    charged: bool = True,
+    attachment_cutoff: float = 1.9,
+    altloc: str = "A",
+    bond_tolerance: float = 0.3,
+) -> tuple[Molecule, list[GlycanAttachment]]:
+    """Reads the glycans of a PDBx/mmCIF file as a ProLIF molecule.
+
+    Unlike PDB-format files, mmCIF files are available for every entry of the
+    PDB, including large structures, multi-character chain IDs and 5-character
+    chemical component codes. Atoms are read from the ``_atom_site`` category
+    of the first model, using author chain IDs and residue numbers
+    (``auth_asym_id``, ``auth_seq_id``) like PDB-format files, so that residues
+    match those of a protein read from the PDB file of the same entry.
+
+    Parameters
+    ----------
+    cif : str or PathLike
+        Path to an mmCIF file (optionally gzip-compressed, ``.cif.gz``), or the
+        content of an mmCIF file.
+    chains : list of str, optional
+        Only keep glycan residues from these chains.
+    resnames : list of str, optional
+        Residue names treated as glycan residues. Defaults to
+        :data:`SACCHARIDE_RESNAMES`.
+    charged : bool
+        Ionize carboxyl, sulfate and phosphate groups and protonate free amines
+        (physiological pH).
+    attachment_cutoff : float
+        Maximum distance between a glycan atom and a non-glycan atom for them to
+        be considered covalently bonded.
+    altloc : str
+        Alternate location kept in addition to atoms without one. Residues that
+        do not have this altloc keep their first one.
+    bond_tolerance : float
+        A glycan atom and a non-glycan atom are only considered bonded if their
+        distance is below the sum of their covalent radii plus this tolerance,
+        and if the pair of elements can form a glycosidic-type bond (C-N, C-O,
+        C-S, C-C, O-P, O-S). Metal coordination and close contacts such as
+        hydrogen bonds are therefore not reported as attachments.
+
+    Returns
+    -------
+    glycan : prolif.molecule.Molecule
+        The glycan(s) with explicit hydrogens, one residue per monosaccharide.
+    attachments : list of GlycanAttachment
+        Covalent bonds between glycan residues and other residues (protein, lipid,
+        aglycone...).
+
+    Raises
+    ------
+    ValueError
+        If no glycan residue is found.
+
+    See Also
+    --------
+    read_glycan_pdb : same for PDB files
+    read_glycan : picks the reader from the file extension
+
+    .. versionadded:: 2.2.3+glycan.mmcif
+    """
+    return _read_glycan(
+        _atoms_from_cif(_read_text(cif)),
+        chains=chains,
+        resnames=resnames,
+        charged=charged,
+        attachment_cutoff=attachment_cutoff,
+        altloc=altloc,
+        bond_tolerance=bond_tolerance,
+    )
+
+
+def read_glycan(
+    path: str | PathLike[str], **kwargs: Any
+) -> tuple[Molecule, list[GlycanAttachment]]:
+    """Reads the glycans of a PDB or PDBx/mmCIF file, chosen from the file
+    extension (``.cif``, ``.mmcif``, optionally ``.gz``: mmCIF; otherwise PDB).
+
+    Keyword arguments are passed to :func:`read_glycan_cif` or
+    :func:`read_glycan_pdb`.
+
+    .. versionadded:: 2.2.3+glycan.mmcif
+    """
+    suffixes = [s.lower() for s in Path(str(path)).suffixes]
+    if suffixes and suffixes[-1] == ".gz":
+        suffixes = suffixes[:-1]
+    if suffixes and suffixes[-1] in {".cif", ".mmcif"}:
+        return read_glycan_cif(path, **kwargs)
+    return read_glycan_pdb(path, **kwargs)
+
+
+def _read_glycan(
+    records: list[_AtomRecord],
+    chains: "Iterable[str] | None",
+    resnames: "Iterable[str] | None",
+    charged: bool,
+    attachment_cutoff: float,
+    altloc: str,
+    bond_tolerance: float,
+) -> tuple[Molecule, list[GlycanAttachment]]:
     names = frozenset(resnames) if resnames is not None else SACCHARIDE_RESNAMES
     chain_set = set(chains) if chains is not None else None
 
-    records: list[str] = []
-    for line in _read_lines(pdb):
-        if line.startswith("ENDMDL"):
-            break
-        if line.startswith(("ATOM  ", "HETATM")) and _element(line) not in {"H", "D"}:
-            records.append(line)
     # alternate locations: per residue, keep atoms without altloc plus the
     # requested altloc, or the first altloc found if the residue lacks it
     # (residues are keyed by chain and number only: microheterogeneity can give
     # each altloc a different residue name, e.g. MAF / MBF)
-    res_altlocs: dict[tuple[str, str], set[str]] = {}
-    for line in records:
-        if line[16] != " ":
-            res_altlocs.setdefault((line[21], line[22:27]), set()).add(line[16])
+    res_altlocs: dict[tuple[str, int, str], set[str]] = {}
+    for rec in records:
+        if rec.altloc:
+            res_altlocs.setdefault(rec.residue_key, set()).add(rec.altloc)
     keep_altloc = {
         key: altloc if altloc in locs else min(locs)
         for key, locs in res_altlocs.items()
     }
 
-    glycan_lines: list[str] = []
-    other_lines: list[str] = []
-    for line in records:
-        if line[16] != " " and line[16] != keep_altloc[line[21], line[22:27]]:
+    glycan_atoms: list[_AtomRecord] = []
+    other_atoms: list[_AtomRecord] = []
+    for rec in records:
+        if rec.altloc and rec.altloc != keep_altloc[rec.residue_key]:
             continue
-        resname = line[17:20].strip()
-        if resname in _WATER:
+        if rec.resname in _WATER:
             continue
         is_glycan = (
-            line.startswith("HETATM")
-            and resname in names
-            and (chain_set is None or line[21].strip() in chain_set)
+            rec.hetatm
+            and rec.resname in names
+            and (chain_set is None or rec.chain in chain_set)
         )
-        (glycan_lines if is_glycan else other_lines).append(line)
-    if not glycan_lines:
+        (glycan_atoms if is_glycan else other_atoms).append(rec)
+    if not glycan_atoms:
         raise ValueError("No glycan residue found in the input")
 
     # covalent attachments to non-glycan atoms
-    gxyz = np.array([_xyz(line) for line in glycan_lines])
+    gxyz = np.array([rec.xyz for rec in glycan_atoms])
     attachments: list[GlycanAttachment] = []
-    attach_lines: list[str] = []
+    attach_atoms: list[_AtomRecord] = []
     attach_partner: list[int] = []  # index of the bonded glycan atom
-    if other_lines:
-        oxyz = np.array([_xyz(line) for line in other_lines])
+    if other_atoms:
+        oxyz = np.array([rec.xyz for rec in other_atoms])
         lo, hi = gxyz.min(0) - attachment_cutoff, gxyz.max(0) + attachment_cutoff
         near = np.where(((oxyz >= lo) & (oxyz <= hi)).all(1))[0]
-        gelem = [_element(line) for line in glycan_lines]
         for j in near:
-            oelem = _element(other_lines[j])
+            orec = other_atoms[j]
+            oelem = orec.element
             if oelem not in _COVALENT_RADII:
                 continue  # metal coordination is not a covalent attachment
             d = np.linalg.norm(gxyz - oxyz[j], axis=1)
             i = int(d.argmin())
+            grec = glycan_atoms[i]
+            gelem = grec.element
             if (
                 d[i] <= attachment_cutoff
-                and (gelem[i], oelem) in _ATTACHMENT_PAIRS
+                and (gelem, oelem) in _ATTACHMENT_PAIRS
                 # a glycan O bonded to a carbon is only plausible for the
                 # reducing-end O1 (aglycone); otherwise it is a close contact
-                and not (
-                    (gelem[i], oelem) == ("O", "C")
-                    and glycan_lines[i][12:16].strip() != "O1"
-                )
+                and not ((gelem, oelem) == ("O", "C") and grec.name != "O1")
                 and d[i]
-                <= _COVALENT_RADII[gelem[i]] + _COVALENT_RADII[oelem] + bond_tolerance
+                <= _COVALENT_RADII[gelem] + _COVALENT_RADII[oelem] + bond_tolerance
             ):
-                gl, ol = glycan_lines[i], other_lines[j]
                 attachments.append(
                     GlycanAttachment(
-                        _resid(gl),
-                        gl[12:16].strip(),
-                        _resid(ol),
-                        ol[12:16].strip(),
-                        float(d[i]),
+                        grec.resid, grec.name, orec.resid, orec.name, float(d[i])
                     )
                 )
-                attach_lines.append(ol)
+                attach_atoms.append(orec)
                 attach_partner.append(i)
 
-    n_glycan = len(glycan_lines)
-    # altlocs were already selected: blank them so that RDKit keeps every atom
-    block = (
-        "".join(
-            f"{line[:16]} {line[17:]:<63}\n" for line in glycan_lines + attach_lines
-        )
-        + "END\n"
-    )
-    mol = Chem.MolFromPDBBlock(
-        block, removeHs=False, sanitize=False, proximityBonding=True
-    )
-    if mol is None:  # pragma: no cover
-        raise ValueError("RDKit could not parse the glycan atoms")
-    rwmol = Chem.RWMol(mol)
-    for bond in rwmol.GetBonds():
-        bond.SetBondType(Chem.BondType.SINGLE)
-    for atom in rwmol.GetAtoms():
-        # charges written in the PDB file (columns 79-80) are reassigned below
-        atom.SetFormalCharge(0)
+    n_glycan = len(glycan_atoms)
+    rwmol = _build_mol(glycan_atoms + attach_atoms)
     _remove_spurious_bonds(rwmol)
     # attachment atoms are only kept to place the anomeric hydrogen: keep only
     # their bond to the glycan atom they are attached to
