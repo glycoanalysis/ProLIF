@@ -50,6 +50,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from rdkit import Chem
 
+from prolif.io._saccharide_codes import CCD_SACCHARIDE_CODES
 from prolif.molecule import Molecule
 from prolif.residue import ResidueId
 
@@ -63,8 +64,8 @@ __all__ = [
     "read_glycan_pdb",
 ]
 
-#: Chemical component codes of common monosaccharides found in the PDB.
-SACCHARIDE_RESNAMES: frozenset[str] = frozenset(
+#: Hand-picked codes of common monosaccharides, kept in addition to the CCD list.
+_COMMON_SACCHARIDES: frozenset[str] = frozenset(
     {
         # hexoses
         "GLC",
@@ -157,7 +158,29 @@ SACCHARIDE_RESNAMES: frozenset[str] = frozenset(
     }
 )
 
+#: Chemical component codes treated as glycan residues by default: every code
+#: whose wwPDB CCD type is a saccharide (see :mod:`prolif.io._saccharide_codes`)
+#: plus a few common ones.
+SACCHARIDE_RESNAMES: frozenset[str] = CCD_SACCHARIDE_CODES | _COMMON_SACCHARIDES
+
 _WATER = frozenset({"HOH", "WAT", "DOD", "H2O"})
+
+# covalent radii (A) used to decide whether a glycan atom is bonded to a
+# non-glycan atom; only these elements can form a glycan attachment
+_COVALENT_RADII = {"C": 0.76, "N": 0.71, "O": 0.66, "S": 1.05, "P": 1.07}
+# allowed (glycan element, other element) pairs: anomeric C to N/O/S/C of the
+# protein or aglycone, or glycan O to C/P/S (e.g. phosphodiester, O-acyl)
+_ATTACHMENT_PAIRS = {
+    ("C", "N"),
+    ("C", "O"),
+    ("C", "S"),
+    ("C", "C"),
+    ("O", "C"),
+    ("O", "P"),
+    ("O", "S"),
+}
+# maximum number of bonds per element for heavy-atom graphs without hydrogens
+_MAX_DEGREE = {"C": 4, "N": 3, "O": 2, "S": 4, "P": 4}
 
 
 @dataclass(frozen=True)
@@ -224,17 +247,83 @@ def _is_planar(mol: Chem.Mol, atom: Chem.Atom, tolerance: float = 0.2) -> bool:
     return bool(abs(np.dot(center - nbrs[0], normal / norm)) < tolerance)
 
 
-def _perceive_bond_orders(mol: Chem.RWMol, charged: bool) -> None:
+def _remove_spurious_bonds(mol: Chem.RWMol) -> None:
+    """Removes the longest bonds of atoms that have more neighbors than allowed.
+
+    Proximity bonding connects atoms that are merely close (clashes, overlapping
+    conformers). Bonds between different residues are removed first, then the
+    longest ones.
+    """
+
+    def resid(atom: Chem.Atom) -> tuple:
+        info = atom.GetPDBResidueInfo()
+        return (info.GetResidueNumber(), info.GetChainId(), info.GetInsertionCode())
+
+    for atom in mol.GetAtoms():
+        max_degree = _MAX_DEGREE.get(atom.GetSymbol())
+        if max_degree is None or atom.GetDegree() <= max_degree:
+            continue
+        nbrs = sorted(
+            atom.GetNeighbors(),
+            key=lambda n: (resid(n) == resid(atom), -_distance(mol, atom, n)),
+        )
+        for nbr in nbrs[: atom.GetDegree() - max_degree]:
+            mol.RemoveBond(atom.GetIdx(), nbr.GetIdx())
+
+
+def _perceive_carbon_double_bonds(
+    mol: Chem.RWMol,
+    anchored: "frozenset[int]" = frozenset(),
+    max_length: float = 1.42,
+) -> None:
+    """Assigns C=C double bonds between trigonal planar carbons (unsaturated
+    uronic acids, aromatic or olefinic aglycones). Shortest bonds first, each
+    carbon gets at most one double bond (Kekule structure for aromatic rings).
+    """
+
+    def trigonal(atom: Chem.Atom) -> bool:
+        if atom.GetAtomicNum() != 6 or atom.GetDegree() not in (2, 3):
+            return False
+        if atom.GetIdx() in anchored:  # bonded to the protein: sp3 anomeric C
+            return False
+        if any(b.GetBondType() == Chem.BondType.DOUBLE for b in atom.GetBonds()):
+            return False
+        return atom.GetDegree() == 2 or _is_planar(mol, atom)
+
+    candidates = []
+    for bond in mol.GetBonds():
+        a, b = bond.GetBeginAtom(), bond.GetEndAtom()
+        if bond.GetBondType() != Chem.BondType.SINGLE:
+            continue
+        if not (trigonal(a) and trigonal(b)):
+            continue
+        d = _distance(mol, a, b)
+        if d <= max_length:
+            candidates.append((d, a.GetIdx(), b.GetIdx()))
+    used: set[int] = set()
+    for _, i, j in sorted(candidates):
+        if i in used or j in used:
+            continue
+        mol.GetBondBetweenAtoms(i, j).SetBondType(Chem.BondType.DOUBLE)
+        used.update((i, j))
+
+
+def _perceive_bond_orders(
+    mol: Chem.RWMol, charged: bool, anchored: "frozenset[int]" = frozenset()
+) -> None:
     """Assigns double bonds and charges of a saccharide heavy-atom graph in place.
 
-    Every bond is expected to be single on input.
+    Every bond is expected to be single on input. ``anchored`` atoms are bonded to
+    an atom outside of ``mol`` (protein, aglycone) and are never terminal.
     """
 
     def terminal_oxygens(atom: Chem.Atom) -> list[Chem.Atom]:
         return [
             nbr
             for nbr in atom.GetNeighbors()
-            if nbr.GetAtomicNum() == 8 and nbr.GetDegree() == 1
+            if nbr.GetAtomicNum() == 8
+            and nbr.GetDegree() == 1
+            and nbr.GetIdx() not in anchored
         ]
 
     for atom in mol.GetAtoms():
@@ -244,8 +333,11 @@ def _perceive_bond_orders(mol: Chem.RWMol, charged: bool) -> None:
             continue
         if anum == 6 and atom.GetDegree() == 3 and _is_planar(mol, atom):
             # amide / ketone (1 terminal O) or carboxylic acid (2 terminal O):
-            # the shortest C-O bond is the double bond
+            # the shortest C-O bond is the double bond. A C-O bond longer than
+            # 1.32 A is a hydroxyl on a distorted sp3 carbon, not a carbonyl
             term_o.sort(key=lambda o: _distance(mol, atom, o))
+            if _distance(mol, atom, term_o[0]) > 1.32:
+                continue
             mol.GetBondBetweenAtoms(atom.GetIdx(), term_o[0].GetIdx()).SetBondType(
                 Chem.BondType.DOUBLE
             )
@@ -267,12 +359,14 @@ def _perceive_bond_orders(mol: Chem.RWMol, charged: bool) -> None:
             if charged:
                 for o in term_o[1:]:
                     o.SetFormalCharge(-1)
+    _perceive_carbon_double_bonds(mol, anchored)
     if charged:
         # free amines (e.g. glucosamine, neuraminic acid) are protonated
         for atom in mol.GetAtoms():
             if (
                 atom.GetAtomicNum() == 7
                 and atom.GetDegree() == 1
+                and atom.GetIdx() not in anchored
                 and all(
                     b.GetBondType() == Chem.BondType.SINGLE for b in atom.GetBonds()
                 )
@@ -288,6 +382,7 @@ def read_glycan_pdb(
     charged: bool = True,
     attachment_cutoff: float = 1.9,
     altloc: str = "A",
+    bond_tolerance: float = 0.3,
 ) -> tuple[Molecule, list[GlycanAttachment]]:
     """Reads the glycans of a PDB file as a ProLIF molecule.
 
@@ -307,7 +402,14 @@ def read_glycan_pdb(
         Maximum distance between a glycan atom and a non-glycan atom for them to
         be considered covalently bonded.
     altloc : str
-        Alternate location kept in addition to atoms without one.
+        Alternate location kept in addition to atoms without one. Residues that
+        do not have this altloc keep their first one.
+    bond_tolerance : float
+        A glycan atom and a non-glycan atom are only considered bonded if their
+        distance is below the sum of their covalent radii plus this tolerance,
+        and if the pair of elements can form a glycosidic-type bond (C-N, C-O,
+        C-S, C-C, O-P, O-S). Metal coordination and close contacts such as
+        hydrogen bonds are therefore not reported as attachments.
 
     Returns
     -------
@@ -325,14 +427,29 @@ def read_glycan_pdb(
     names = frozenset(resnames) if resnames is not None else SACCHARIDE_RESNAMES
     chain_set = set(chains) if chains is not None else None
 
-    glycan_lines: list[str] = []
-    other_lines: list[str] = []
+    records: list[str] = []
     for line in _read_lines(pdb):
         if line.startswith("ENDMDL"):
             break
-        if not line.startswith(("ATOM  ", "HETATM")):
-            continue
-        if line[16] not in (" ", altloc) or _element(line) in ("H", "D"):
+        if line.startswith(("ATOM  ", "HETATM")) and _element(line) not in ("H", "D"):
+            records.append(line)
+    # alternate locations: per residue, keep atoms without altloc plus the
+    # requested altloc, or the first altloc found if the residue lacks it
+    # (residues are keyed by chain and number only: microheterogeneity can give
+    # each altloc a different residue name, e.g. MAF / MBF)
+    res_altlocs: dict[tuple[str, str], set[str]] = {}
+    for line in records:
+        if line[16] != " ":
+            res_altlocs.setdefault((line[21], line[22:27]), set()).add(line[16])
+    keep_altloc = {
+        key: altloc if altloc in locs else min(locs)
+        for key, locs in res_altlocs.items()
+    }
+
+    glycan_lines: list[str] = []
+    other_lines: list[str] = []
+    for line in records:
+        if line[16] != " " and line[16] != keep_altloc[(line[21], line[22:27])]:
             continue
         resname = line[17:20].strip()
         if resname in _WATER:
@@ -350,14 +467,30 @@ def read_glycan_pdb(
     gxyz = np.array([_xyz(line) for line in glycan_lines])
     attachments: list[GlycanAttachment] = []
     attach_lines: list[str] = []
+    attach_partner: list[int] = []  # index of the bonded glycan atom
     if other_lines:
         oxyz = np.array([_xyz(line) for line in other_lines])
         lo, hi = gxyz.min(0) - attachment_cutoff, gxyz.max(0) + attachment_cutoff
         near = np.where(((oxyz >= lo) & (oxyz <= hi)).all(1))[0]
+        gelem = [_element(line) for line in glycan_lines]
         for j in near:
+            oelem = _element(other_lines[j])
+            if oelem not in _COVALENT_RADII:
+                continue  # metal coordination is not a covalent attachment
             d = np.linalg.norm(gxyz - oxyz[j], axis=1)
             i = int(d.argmin())
-            if d[i] <= attachment_cutoff:
+            if (
+                d[i] <= attachment_cutoff
+                and (gelem[i], oelem) in _ATTACHMENT_PAIRS
+                # a glycan O bonded to a carbon is only plausible for the
+                # reducing-end O1 (aglycone); otherwise it is a close contact
+                and not (
+                    (gelem[i], oelem) == ("O", "C")
+                    and glycan_lines[i][12:16].strip() != "O1"
+                )
+                and d[i]
+                <= _COVALENT_RADII[gelem[i]] + _COVALENT_RADII[oelem] + bond_tolerance
+            ):
                 gl, ol = glycan_lines[i], other_lines[j]
                 attachments.append(
                     GlycanAttachment(
@@ -369,9 +502,16 @@ def read_glycan_pdb(
                     )
                 )
                 attach_lines.append(ol)
+                attach_partner.append(i)
 
     n_glycan = len(glycan_lines)
-    block = "".join(f"{line:<80}\n" for line in glycan_lines + attach_lines) + "END\n"
+    # altlocs were already selected: blank them so that RDKit keeps every atom
+    block = (
+        "".join(
+            f"{line[:16]} {line[17:]:<63}\n" for line in glycan_lines + attach_lines
+        )
+        + "END\n"
+    )
     mol = Chem.MolFromPDBBlock(
         block, removeHs=False, sanitize=False, proximityBonding=True
     )
@@ -380,18 +520,31 @@ def read_glycan_pdb(
     rwmol = Chem.RWMol(mol)
     for bond in rwmol.GetBonds():
         bond.SetBondType(Chem.BondType.SINGLE)
-    # attachment atoms are only kept to place the anomeric hydrogen: cut their
-    # bonds to anything but the glycan
-    for idx in range(n_glycan, rwmol.GetNumAtoms()):
+    for atom in rwmol.GetAtoms():
+        # charges written in the PDB file (columns 79-80) are reassigned below
+        atom.SetFormalCharge(0)
+    _remove_spurious_bonds(rwmol)
+    # attachment atoms are only kept to place the anomeric hydrogen: keep only
+    # their bond to the glycan atom they are attached to
+    for k, idx in enumerate(range(n_glycan, rwmol.GetNumAtoms())):
+        partner = attach_partner[k]
         for nbr in list(rwmol.GetAtomWithIdx(idx).GetNeighbors()):
-            if nbr.GetIdx() >= n_glycan:
+            if nbr.GetIdx() != partner:
                 rwmol.RemoveBond(idx, nbr.GetIdx())
+        if rwmol.GetBondBetweenAtoms(idx, partner) is None:
+            rwmol.AddBond(idx, partner, Chem.BondType.SINGLE)
+    anchored = frozenset(
+        nbr.GetIdx()
+        for idx in range(n_glycan, rwmol.GetNumAtoms())
+        for nbr in rwmol.GetAtomWithIdx(idx).GetNeighbors()
+        if nbr.GetIdx() < n_glycan
+    )
     glycan_only = Chem.RWMol(rwmol)
     for idx in range(rwmol.GetNumAtoms() - 1, n_glycan - 1, -1):
         glycan_only.RemoveAtom(idx)
     # perceive bond orders on the glycan only (attachment atoms would look like
     # terminal atoms), then copy them back
-    _perceive_bond_orders(glycan_only, charged)
+    _perceive_bond_orders(glycan_only, charged, anchored)
     for bond in glycan_only.GetBonds():
         rwmol.GetBondBetweenAtoms(
             bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
