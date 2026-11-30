@@ -245,3 +245,82 @@ def test_drop_attachment_interactions() -> None:
     # residues are matched regardless of their segment number
     ifp = {(ResidueId("NAG", 1, 0, "D"), ResidueId("ASN", 234, 3, "A")): {}}
     assert drop_attachment_interactions(ifp, [att]) == {}
+
+
+def _with_altloc(block: str, altloc: str) -> str:
+    return "\n".join(
+        line[:16] + altloc + line[17:] if line.startswith("HETATM") else line
+        for line in block.splitlines()
+    )
+
+
+class TestReaderRobustness:
+    """Cases found while validating on ~280 PDB lectin/glycoprotein entries."""
+
+    def test_ccd_saccharide_codes(self) -> None:
+        from prolif.io.glycan import SACCHARIDE_RESNAMES
+
+        # methyl alpha-mannoside, very common in lectin structures
+        assert {"MMA", "NAG", "SIA", "MBF"} <= SACCHARIDE_RESNAMES
+        assert len(SACCHARIDE_RESNAMES) > 1000
+
+    def test_residue_with_only_altloc_b(self) -> None:
+        mol, attachments = read_glycan_pdb(_with_altloc(CHITOBIOSE_ASN, "B"))
+        assert mol.n_residues == 2
+        assert len(attachments) == 1
+
+    def test_pdb_formal_charges_ignored(self) -> None:
+        # CCD-style charge in columns 79-80 on a carboxylate oxygen
+        block = (
+            "HETATM    1  C1  SIA S   1       0.000   0.000   0.000  1.00  0.00"
+            "           C\n"
+            "HETATM    2  C2  SIA S   1       1.520   0.000   0.000  1.00  0.00"
+            "           C\n"
+            "HETATM    3  O1A SIA S   1      -0.620   1.070   0.000  1.00  0.00"
+            "           O\n"
+            "HETATM    4  O1B SIA S   1      -0.680  -1.140   0.000  1.00  0.00"
+            "           O1-\n"
+            "END\n"
+        )
+        mol, _ = read_glycan_pdb(block)
+        assert Chem.GetFormalCharge(mol) == -1
+
+    def test_metal_is_not_an_attachment(self) -> None:
+        block = CHITOBIOSE_ASN.replace(
+            "END",
+            "HETATM 9999 CA    CA A 900     194.000 243.000 247.000  1.00 20.00"
+            "          CA\nEND",
+        )
+        # put the calcium 1.8 A from an oxygen of the second NAG
+        o6 = next(
+            line
+            for line in block.splitlines()
+            if line.startswith("HETATM") and line[12:16] == " O6 " and line[25] == "2"
+        )
+        x, y, z = (float(o6[i : i + 8]) for i in (30, 38, 46))
+        ca = (
+            f"HETATM 9999 CA    CA A 900    {x + 1.8:8.3f}{y:8.3f}{z:8.3f}  1.00 20.00"
+            "          CA"
+        )
+        block = "\n".join(
+            ca if line.startswith("HETATM 9999") else line
+            for line in block.splitlines()
+        )
+        _, attachments = read_glycan_pdb(block)
+        assert [a.protein_residue.name for a in attachments] == ["ASN"]
+
+    def test_close_contact_is_not_an_attachment(self) -> None:
+        o6 = next(
+            line
+            for line in CHITOBIOSE_ASN.splitlines()
+            if line.startswith("HETATM") and line[12:16] == " O6 " and line[25] == "2"
+        )
+        x, y, z = (float(o6[i : i + 8]) for i in (30, 38, 46))
+        arg = (
+            f"ATOM   9999  NH1 ARG A 500    {x + 1.7:8.3f}{y:8.3f}{z:8.3f}  1.00 20.00"
+            "           N"
+        )
+        block = CHITOBIOSE_ASN.replace("END", arg + "\nEND")
+        mol, attachments = read_glycan_pdb(block)
+        assert [a.protein_residue.name for a in attachments] == ["ASN"]
+        assert sum(a.GetNumRadicalElectrons() for a in mol.GetAtoms()) == 0
