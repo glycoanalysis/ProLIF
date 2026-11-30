@@ -11,6 +11,8 @@ from prolif.interactions import CHPi, PiCH
 from prolif.io.glycan import (
     GlycanAttachment,
     drop_attachment_interactions,
+    read_glycan,
+    read_glycan_cif,
     read_glycan_pdb,
 )
 from prolif.residue import ResidueId
@@ -324,3 +326,84 @@ class TestReaderRobustness:
         mol, attachments = read_glycan_pdb(block)
         assert [a.protein_residue.name for a in attachments] == ["ASN"]
         assert sum(a.GetNumRadicalElectrons() for a in mol.GetAtoms()) == 0
+
+
+def _pdb_to_cif(
+    block: str, chain_map: dict[str, str] | None = None, models: int = 1
+) -> str:
+    """Minimal mmCIF (_atom_site loop) equivalent of a PDB block."""
+    chain_map = chain_map or {}
+    cols = [
+        "group_PDB", "id", "type_symbol", "label_atom_id", "label_alt_id",
+        "label_comp_id", "label_asym_id", "label_seq_id", "pdbx_PDB_ins_code",
+        "Cartn_x", "Cartn_y", "Cartn_z", "occupancy", "B_iso_or_equiv",
+        "auth_seq_id", "auth_comp_id", "auth_asym_id", "auth_atom_id",
+        "pdbx_PDB_model_num",
+    ]  # fmt: skip
+    rows = []
+    serial = 0
+    for model in range(1, models + 1):
+        for line in block.splitlines():
+            if not line.startswith(("ATOM", "HETATM")):
+                continue
+            serial += 1
+            name = line[12:16].strip()
+            qname = f'"{name}"' if "'" in name else name
+            chain = chain_map.get(line[21], line[21])
+            rows.append(
+                " ".join([
+                    line[:6].strip(), str(serial), line[76:78].strip(), qname,
+                    line[16].strip() or ".", line[17:20].strip(), "X",
+                    ".", line[26].strip() or "?",
+                    f"{float(line[30:38]) + model - 1:.3f}", line[38:46].strip(),
+                    line[46:54].strip(), "1.00", "20.00", line[22:26].strip(),
+                    line[17:20].strip(), chain, qname, str(model),
+                ])
+            )  # fmt: skip
+    header = "\n".join(f"_atom_site.{c}" for c in cols)
+    return f"data_TEST\n#\nloop_\n{header}\n" + "\n".join(rows) + "\n#\n"
+
+
+class TestReadGlycanCif:
+    def test_same_as_pdb(self, glycan) -> None:
+        pdb_mol, pdb_att = glycan
+        cif_mol, cif_att = read_glycan_cif(_pdb_to_cif(CHITOBIOSE_ASN))
+        assert [str(r) for r in cif_mol.residues] == [str(r) for r in pdb_mol.residues]
+        assert Chem.MolToSmiles(cif_mol) == Chem.MolToSmiles(pdb_mol)
+        assert [str(a) for a in cif_att] == [str(a) for a in pdb_att]
+
+    def test_multi_character_chain_ids(self) -> None:
+        cif = _pdb_to_cif(CHITOBIOSE_ASN, chain_map={"D": "AAA", "A": "BB"})
+        mol, attachments = read_glycan_cif(cif)
+        assert {r.chain for r in mol.residues} == {"AAA"}
+        assert attachments[0].protein_residue == ResidueId("ASN", 234, chain="BB")
+        mol, _ = read_glycan_cif(cif, chains=["AAA"])
+        assert mol.n_residues == 2
+
+    def test_long_residue_names(self) -> None:
+        # CCD codes can have up to 5 characters in mmCIF files
+        cif = _pdb_to_cif(CHITOBIOSE_ASN).replace(" NAG ", " A1XYZ ")
+        mol, _ = read_glycan_cif(cif, resnames=["A1XYZ"])
+        assert {r.name for r in mol.residues} == {"A1XYZ"}
+
+    def test_first_model_only(self) -> None:
+        mol, _ = read_glycan_cif(_pdb_to_cif(CHITOBIOSE_ASN, models=2))
+        assert mol.n_residues == 2
+
+    def test_gzip_file_and_dispatch(self, tmp_path) -> None:
+        import gzip
+
+        path = tmp_path / "test.cif.gz"
+        with gzip.open(path, "wt") as fh:
+            fh.write(_pdb_to_cif(CHITOBIOSE_ASN))
+        mol, attachments = read_glycan(path)
+        assert mol.n_residues == 2
+        assert len(attachments) == 1
+        pdb_path = tmp_path / "test.pdb"
+        pdb_path.write_text(CHITOBIOSE_ASN)
+        mol, _ = read_glycan(pdb_path)
+        assert mol.n_residues == 2
+
+    def test_no_atom_site(self) -> None:
+        with pytest.raises(ValueError, match="_atom_site"):
+            read_glycan_cif("data_X\n#\n_entry.id X\n#\n")

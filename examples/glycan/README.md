@@ -1,9 +1,10 @@
 # Protein–glycan interactions
 
 `glycan_plif.py` runs an interaction fingerprint between a protein and its
-glycans straight from a PDB file:
+glycans straight from a PDB or PDBx/mmCIF file (`.pdb`, `.cif`, `.mmcif`,
+optionally gzipped):
 
-- glycans are read with `prolif.io.glycan.read_glycan_pdb` (one residue per
+- glycans are read with `prolif.io.glycan.read_glycan` (one residue per
   monosaccharide, bond orders and hydrogens added, protein attachments found),
 - the protein gets hydrogens with PDBFixer (pH 7),
 - interactions: `CHPi` (new), implicit hydrogen bonds, ionic, hydrophobic,
@@ -14,10 +15,18 @@ glycans straight from a PDB file:
 ```bash
 pip install -e . pdbfixer openmm ipython
 python examples/glycan/glycan_plif.py 1KJL.pdb out_1KJL --chains B
+python examples/glycan/glycan_plif.py 1KJL.cif.gz out_1KJL --chains B
 ```
 
-Outputs `interactions.tsv`, `attachments.tsv` and `lignetwork.html` in the
-output folder.
+mmCIF files are available for every PDB entry, including large structures
+that have no PDB-format file (> 99,999 atoms, multi-character chain IDs,
+5-character CCD codes). The receptor with hydrogens is written as PDB, or as
+mmCIF when it does not fit the PDB format (`--receptor-format` forces one);
+reading an mmCIF receptor with MDAnalysis needs `gemmi`.
+
+Outputs `interactions.tsv`, `attachments.tsv`, `lignetwork.html` and the
+receptor with hydrogens (`receptor_h.pdb` or `receptor_h.cif`) in the output
+folder.
 
 ## CH–π: any C–H or sugar ring C–H only
 

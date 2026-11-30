@@ -1,26 +1,33 @@
 """Protein-glycan interaction fingerprint with the glycan-enabled ProLIF fork.
 
-usage: python glycan_plif.py STRUCTURE.pdb OUTDIR [--chains B C] [--keep-attachment]
+usage: python glycan_plif.py STRUCTURE OUTDIR [--chains B C] [--keep-attachment]
+                             [--receptor-format {auto,pdb,cif}]
 
-- receptor: protein only, hydrogens added with PDBFixer (pH 7)
-- glycan: prolif.io.glycan.read_glycan_pdb (one residue per monosaccharide)
+STRUCTURE is a PDB (.pdb) or PDBx/mmCIF (.cif, .mmcif) file, optionally gzipped.
+
+- receptor: protein only, hydrogens added with PDBFixer (pH 7), written as PDB,
+  or as mmCIF when it does not fit the PDB format (> 99,999 atoms or
+  multi-character chain IDs); reading the mmCIF receptor needs gemmi
+- glycan: prolif.io.glycan.read_glycan (one residue per monosaccharide)
 - interactions: CHPi, implicit H-bonds, ionic, hydrophobic, pi stacking
 - writes interactions.tsv, attachments.tsv and lignetwork.html into OUTDIR
 """
 
 import argparse
 import csv
+import gzip
+import shutil
 import warnings
 from pathlib import Path
 
 warnings.filterwarnings("ignore")
 
 import MDAnalysis as mda
-from openmm.app import PDBFile
+from openmm.app import PDBFile, PDBxFile
 from pdbfixer import PDBFixer
 
 import prolif as plf
-from prolif.io.glycan import drop_attachment_interactions, read_glycan_pdb
+from prolif.io.glycan import drop_attachment_interactions, read_glycan
 
 INTERACTIONS = [
     "CHPi",
@@ -34,7 +41,14 @@ INTERACTIONS = [
 ]
 
 
-def protein_with_h(src: Path, out: Path) -> tuple[Path, list[tuple[int, int]]]:
+def protein_with_h(
+    src: Path, outdir: Path, fmt: str = "auto"
+) -> tuple[Path, list[tuple[int, int]]]:
+    if src.suffix == ".gz":  # PDBFixer reads uncompressed files only
+        plain = outdir / src.stem
+        with gzip.open(src, "rb") as fin, plain.open("wb") as fout:
+            shutil.copyfileobj(fin, fout)
+        src = plain
     fixer = PDBFixer(filename=str(src))
     fixer.removeHeterogens(keepWater=False)
     fixer.findMissingResidues()
@@ -42,15 +56,22 @@ def protein_with_h(src: Path, out: Path) -> tuple[Path, list[tuple[int, int]]]:
     fixer.findMissingAtoms()
     fixer.addMissingAtoms()
     fixer.addMissingHydrogens(7.0)
+    if fmt == "auto":
+        fits_pdb = fixer.topology.getNumAtoms() <= 99_999 and all(
+            len(chain.id) <= 1 for chain in fixer.topology.chains()
+        )
+        fmt = "pdb" if fits_pdb else "cif"
+    out = outdir / f"receptor_h.{fmt}"
     with out.open("w") as fh:
-        PDBFile.writeFile(fixer.topology, fixer.positions, fh, keepIds=True)
+        writer = PDBFile if fmt == "pdb" else PDBxFile
+        writer.writeFile(fixer.topology, fixer.positions, fh, keepIds=True)
     bonds = [(b.atom1.index, b.atom2.index) for b in fixer.topology.bonds()]
     return out, bonds
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("pdb", type=Path)
+    ap.add_argument("structure", type=Path, help="PDB or mmCIF file")
     ap.add_argument("outdir", type=Path)
     ap.add_argument("--chains", nargs="*", help="glycan chains to keep")
     ap.add_argument(
@@ -58,10 +79,16 @@ def main() -> None:
         action="store_true",
         help="keep contacts with the residue a glycan is covalently attached to",
     )
+    ap.add_argument(
+        "--receptor-format",
+        choices=["auto", "pdb", "cif"],
+        default="auto",
+        help="format of the receptor file with hydrogens",
+    )
     args = ap.parse_args()
     args.outdir.mkdir(parents=True, exist_ok=True)
 
-    glycan, attachments = read_glycan_pdb(args.pdb, chains=args.chains)
+    glycan, attachments = read_glycan(args.structure, chains=args.chains)
     print(f"glycan: {glycan.n_residues} residues, {len(attachments)} attachment(s)")
     with (args.outdir / "attachments.tsv").open("w", newline="") as fh:
         w = csv.writer(fh, delimiter="\t")
@@ -85,7 +112,7 @@ def main() -> None:
                 ]
             )
 
-    rec, bonds = protein_with_h(args.pdb, args.outdir / "receptor_h.pdb")
+    rec, bonds = protein_with_h(args.structure, args.outdir, args.receptor_format)
     u = mda.Universe(str(rec))
     # use the exact topology from PDBFixer instead of guessing bonds from distances
     u.add_TopologyAttr("bonds", bonds)

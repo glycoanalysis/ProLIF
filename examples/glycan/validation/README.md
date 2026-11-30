@@ -9,6 +9,8 @@ python fetch_sets.py 150 150          # sample entries from the RCSB Search API 
 python validate_reader.py reader_results.json && python summarize_reader.py reader_results.json
 python chpi_benchmark.py chpi_benchmark.json
 python lectin_stats.py reader_results.json lectin_stats.json
+# download mmCIF files (<code>.cif.gz) into cif/
+python compare_pdb_cif.py compare_pdb_cif.json
 ```
 
 ## Data
@@ -74,3 +76,23 @@ Most frequent sugar carbons: Glc/BGC C5, C4, C6; Gal C4, C5, C6, C3, i.e. the
 agree with the survey of Hudson et al. 2015 (doi:10.1021/jacs.5b08424).
 2 entries (4CE8, 9GR4) failed in the protein preparation (PDBFixer/MDAnalysis),
 not in the glycan code.
+
+## 4. PDB vs. PDBx/mmCIF input
+
+The same 300 entries were read from their mmCIF files with `read_glycan_cif`
+and compared with `read_glycan_pdb` (residues, canonical SMILES of the glycan
+with hydrogens, number of atoms, formal charge, attachments):
+
+- 282 entries with both formats: **281 identical**; the remaining one (9SYA)
+  differs only in an attachment distance printed as 1.43 vs. 1.44 Å
+  (coordinate rounding).
+- 18 entries available as mmCIF only: 10 contain glycans, all read (up to 28
+  residues and 6 attachments); the other 8 contain no saccharide according
+  to the CCD (their 5-character ligand codes are non-polymers). Heavy-atom
+  counts match gemmi.
+- Large mmCIF-only structures: 9N9J (183,289 heavy atoms, 74 chains) and 4YD9
+  (261,470 heavy atoms, 80 chains with 2-character IDs) give 20 and 130 glycan
+  residues, 4 and 50 attachments, no radicals, in about 10 and 15 s.
+- `examples/glycan/glycan_plif.py` gives identical `interactions.tsv` and
+  `attachments.tsv` for 1KJL and 6VXX from PDB and from mmCIF, with the
+  receptor written as PDB or as mmCIF.
