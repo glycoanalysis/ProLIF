@@ -42,6 +42,7 @@ Example
 .. versionadded:: 2.2.3+glycan
 """
 
+import string
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
@@ -220,7 +221,7 @@ def _xyz(line: str) -> tuple[float, float, float]:
 def _element(line: str) -> str:
     elem = line[76:78].strip()
     if not elem:
-        elem = line[12:14].strip().lstrip("0123456789")[:1]
+        elem = line[12:14].strip().lstrip(string.digits)[:1]
     return elem.capitalize()
 
 
@@ -282,7 +283,7 @@ def _perceive_carbon_double_bonds(
     """
 
     def trigonal(atom: Chem.Atom) -> bool:
-        if atom.GetAtomicNum() != 6 or atom.GetDegree() not in (2, 3):
+        if atom.GetAtomicNum() != 6 or atom.GetDegree() not in {2, 3}:
             return False
         if atom.GetIdx() in anchored:  # bonded to the protein: sp3 anomeric C
             return False
@@ -431,7 +432,7 @@ def read_glycan_pdb(
     for line in _read_lines(pdb):
         if line.startswith("ENDMDL"):
             break
-        if line.startswith(("ATOM  ", "HETATM")) and _element(line) not in ("H", "D"):
+        if line.startswith(("ATOM  ", "HETATM")) and _element(line) not in {"H", "D"}:
             records.append(line)
     # alternate locations: per residue, keep atoms without altloc plus the
     # requested altloc, or the first altloc found if the residue lacks it
@@ -449,7 +450,7 @@ def read_glycan_pdb(
     glycan_lines: list[str] = []
     other_lines: list[str] = []
     for line in records:
-        if line[16] != " " and line[16] != keep_altloc[(line[21], line[22:27])]:
+        if line[16] != " " and line[16] != keep_altloc[line[21], line[22:27]]:
             continue
         resname = line[17:20].strip()
         if resname in _WATER:
@@ -559,7 +560,7 @@ def read_glycan_pdb(
     # replace each attachment atom by a capping hydrogen placed along the
     # glycan-protein bond (link atom), and remove the hydrogens added to it
     conf = withh.GetConformer()
-    to_remove = set()
+    to_remove: set[int] = set()
     for idx in range(n_glycan, rwmol.GetNumAtoms()):
         cap = withh.GetAtomWithIdx(idx)
         heavy = [n for n in cap.GetNeighbors() if n.GetAtomicNum() > 1]
