@@ -255,3 +255,14 @@ def ihb_asp95a(ihb_protein: Molecule) -> Molecule:
 def ihb_donor_h2o(ihb_protein: Molecule) -> Molecule:
     # return Molecule(ihb_protein["HOH1._"])  # water as a donor
     return Molecule(ihb_protein[332])
+
+
+@pytest.fixture(scope="session")
+def ihb_donor_h2o_other(ihb_protein: Molecule) -> Molecule:
+    """The same water again, as a second object.
+
+    A test that wants a water on both sides has to use this one: a residue
+    paired with *itself* has its atoms filtered out (the atoms would be paired
+    with themselves), so the two sides have to be different residues.
+    """
+    return Molecule(ihb_protein[332])

@@ -526,7 +526,9 @@ class TestInteractions:
             ("ihb_acceptor_tyr167b", "ihb_ligand"),
             ("ihb_asp95a", "ihb_ligand"),
             ("ihb_ligand", "ihb_donor_h2o"),
-            ("ihb_donor_h2o", "ihb_donor_h2o"),  # self-interaction (hacky test)
+            # water on both sides; two objects, because a residue is not paired
+            # with itself (see the ihb_donor_h2o_other fixture)
+            ("ihb_donor_h2o", "ihb_donor_h2o_other"),
         ],
         indirect=["any_mol", "any_other_mol"],
     )
@@ -828,3 +830,60 @@ class TestBridgedInteractions:
         assert len(all_int_data) == 3
         int_data = all_int_data[-1]
         assert "distance_TIP383:3.X_TIP317:3.X" in int_data.metadata
+
+
+class TestIntraResidueFilter:
+    """Interactions of a residue with itself: the atoms must not be paired with
+    themselves or with their own covalent neighbours."""
+
+    @pytest.fixture(scope="class")
+    def glucose(self) -> "Molecule":
+        from rdkit.Chem import AllChem
+
+        mol = Chem.AddHs(
+            Chem.MolFromSmiles("OC[C@H]1O[C@H](O)[C@H](O)[C@@H](O)[C@@H]1O")
+        )
+        AllChem.EmbedMolecule(mol, randomSeed=0xF00D)
+        return prolif.Molecule.from_rdkit(mol)
+
+    def test_different_residues_are_not_filtered(
+        self, ihb_donor_h2o: "Molecule", ihb_donor_h2o_other: "Molecule"
+    ) -> None:
+        from prolif.interactions.base import intra_residue_filter
+
+        assert intra_residue_filter(ihb_donor_h2o[0], ihb_donor_h2o_other[0]) is None
+
+    def test_same_residue_filters_itself_and_its_neighbours(
+        self, glucose: "Molecule"
+    ) -> None:
+        from prolif.interactions.base import MIN_INTRA_RESIDUE_PATH
+        from prolif.interactions.base import intra_residue_filter as make_filter
+
+        residue = glucose[0]
+        skip = make_filter(residue, residue)
+        assert skip is not None
+        distances = Chem.GetDistanceMatrix(residue)
+        for i in range(residue.GetNumAtoms()):
+            assert skip((i,), (i,)), "an atom was paired with itself"
+            for j in range(residue.GetNumAtoms()):
+                expected = bool(distances[i][j] < MIN_INTRA_RESIDUE_PATH)
+                assert skip((i,), (j,)) is expected, (i, j, distances[i][j])
+
+    def test_overlapping_matches_are_filtered(self, glucose: "Molecule") -> None:
+        from prolif.interactions.base import intra_residue_filter
+
+        residue = glucose[0]
+        skip = intra_residue_filter(residue, residue)
+        assert skip is not None
+        assert skip((0, 1, 2), (2, 3, 4)), "matches sharing an atom"
+
+    def test_self_interaction_does_not_raise(self, glucose: "Molecule") -> None:
+        """Without the filter this raises "Cannot normalize a zero length
+        vector" out of RDKit, because an atom is compared with itself."""
+        fp = prolif.Fingerprint(
+            ["HBDonor", "HBAcceptor", "VdWContact"],
+            count=True,
+            ignore=lambda _res1, _res2: False,
+        )
+        ifp = fp.generate(glucose, glucose, metadata=True)
+        assert any(lres == pres for lres, pres in ifp), "no residue met itself"
