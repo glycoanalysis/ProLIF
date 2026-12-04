@@ -7,14 +7,14 @@ This module contains the base classes used to build most of the interactions.
 
 import warnings
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from itertools import product
 from math import degrees, radians
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Literal, Optional, Union, overload
 
 import numpy as np
-from rdkit.Chem import MolFromSmarts
+from rdkit.Chem import GetDistanceMatrix, MolFromSmarts
 from rdkit.Geometry import Point3D
 
 from prolif.interactions.constants import PiR5, PiR6
@@ -24,6 +24,50 @@ from prolif.interactions.utils import (
     get_mapindex,
 )
 from prolif.utils import angle_between_limits, get_centroid, get_ring_normal_vector
+
+#: Bonds that must separate two atoms of the SAME residue before the geometry of
+#: an interaction between them means anything. 0 is an atom with itself (a zero
+#: length vector, which RDKit refuses), 1 is a covalent bond and 2 is the pair
+#: either side of one atom; 3 is the first separation a hydrogen bond can span,
+#: such as O3-C3-C4-O4 around a pyranose ring.
+MIN_INTRA_RESIDUE_PATH = 3
+
+
+def intra_residue_filter(
+    lig_res: "Residue", prot_res: "Residue"
+) -> Optional["Callable[[Iterable[int], Iterable[int]], bool]"]:
+    """Predicate for atom pairs to skip, or ``None`` for two different residues.
+
+    A residue is compared with itself when ``Fingerprint(ignore=...)`` lets a
+    residue pair with itself, which is how intramolecular interactions are
+    found. The matches then come from one molecule, so a match can be paired
+    with itself or with its own neighbours -- the first raises out of RDKit on a
+    zero length vector, and the rest are the covalent structure, not an
+    interaction with it.
+
+    The test is identity, not :attr:`~prolif.residue.Residue.resid`: two
+    residues of two molecules may carry the same id (an unnamed ligand and an
+    unnamed residue are both ``UNL1``) while being different atoms, and
+    filtering those would drop real interactions.
+    """
+    if lig_res is not prot_res:
+        return None
+    distances = getattr(lig_res, "_prolif_topological_distances", None)
+    if distances is None:
+        distances = GetDistanceMatrix(lig_res)
+        lig_res._prolif_topological_distances = distances
+
+    def skip(lig_match: "Iterable[int]", prot_match: "Iterable[int]") -> bool:
+        lig_atoms, prot_atoms = tuple(lig_match), tuple(prot_match)
+        if set(lig_atoms) & set(prot_atoms):
+            return True
+        return bool(
+            min(distances[i][j] for i in lig_atoms for j in prot_atoms)
+            < MIN_INTRA_RESIDUE_PATH
+        )
+
+    return skip
+
 
 if TYPE_CHECKING:
     from typing import TypeVar
@@ -293,8 +337,11 @@ class Distance(Interaction, is_abstract=True):
     ) -> Iterator["InteractionMetadata"]:
         lig_matches = lig_res.GetSubstructMatches(self.lig_pattern)
         prot_matches = prot_res.GetSubstructMatches(self.prot_pattern)
+        skip = intra_residue_filter(lig_res, prot_res)
         if lig_matches and prot_matches:
             for lig_match, prot_match in product(lig_matches, prot_matches):
+                if skip is not None and skip(lig_match, prot_match):
+                    continue
                 alig = Point3D(*lig_res.xyz[lig_match[0]])
                 aprot = Point3D(*prot_res.xyz[prot_match[0]])
                 dist = alig.Distance(aprot)
@@ -356,8 +403,11 @@ class SingleAngle(Interaction, is_abstract=True):
     ) -> Iterator["InteractionMetadata"]:
         lig_matches = lig_res.GetSubstructMatches(self.lig_pattern)
         prot_matches = prot_res.GetSubstructMatches(self.prot_pattern)
+        skip = intra_residue_filter(lig_res, prot_res)
         if lig_matches and prot_matches:
             for lig_match, prot_match in product(lig_matches, prot_matches):
+                if skip is not None and skip(lig_match, prot_match):
+                    continue
                 l1 = Point3D(*lig_res.xyz[lig_match[0]])
                 p1 = Point3D(*prot_res.xyz[prot_match[0]])
                 p2 = Point3D(*prot_res.xyz[prot_match[1]])
@@ -426,8 +476,11 @@ class DoubleAngle(Interaction, is_abstract=True):
     ) -> Iterator["InteractionMetadata"]:
         lig_matches = lig_res.GetSubstructMatches(self.lig_pattern)
         prot_matches = prot_res.GetSubstructMatches(self.prot_pattern)
+        skip = intra_residue_filter(lig_res, prot_res)
         if lig_matches and prot_matches:
             for lig_match, prot_match in product(lig_matches, prot_matches):
+                if skip is not None and skip(lig_match, prot_match):
+                    continue
                 l1 = Point3D(*lig_res.xyz[lig_match[0]])
                 l2 = Point3D(*lig_res.xyz[lig_match[1]])
                 p1 = Point3D(*prot_res.xyz[prot_match[0]])
@@ -510,12 +563,15 @@ class BasePiStacking(Interaction, is_abstract=True):
     def detect(
         self, lig_res: "Residue", prot_res: "Residue"
     ) -> Iterator["InteractionMetadata"]:
+        skip = intra_residue_filter(lig_res, prot_res)
         for pi_rings in product(self.pi_ring, repeat=2):
             res_matches = prot_res.GetSubstructMatches(pi_rings[0])
             lig_matches = lig_res.GetSubstructMatches(pi_rings[1])
             if not (lig_matches and res_matches):
                 continue
             for lig_match, res_match in product(lig_matches, res_matches):
+                if skip is not None and skip(lig_match, res_match):
+                    continue
                 lig_pi_coords = lig_res.xyz[list(lig_match)]
                 lig_centroid = Point3D(*get_centroid(lig_pi_coords))
                 res_pi_coords = prot_res.xyz[list(res_match)]

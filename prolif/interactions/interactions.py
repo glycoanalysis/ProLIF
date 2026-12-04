@@ -25,6 +25,7 @@ from prolif.interactions.base import (
     DoubleAngle,
     Interaction,
     SingleAngle,
+    intra_residue_filter,
 )
 from prolif.interactions.constants import (
     IDEAL_ATOM_ANGLES,
@@ -298,11 +299,14 @@ class CationPi(Interaction):
         self, cation: "Residue", pi: "Residue"
     ) -> Iterator["InteractionMetadata"]:
         cation_matches = cation.GetSubstructMatches(self.cation)
+        skip = intra_residue_filter(cation, pi)
         for pi_ring in self.pi_ring:
             pi_matches = pi.GetSubstructMatches(pi_ring)
             if not (cation_matches and pi_matches):
                 continue
             for cation_match, pi_match in product(cation_matches, pi_matches):
+                if skip is not None and skip(cation_match, pi_match):
+                    continue
                 cat = Geometry.Point3D(*cation.xyz[cation_match[0]])
                 # get coordinates of atoms matching pi-system
                 pi_coords = pi.xyz[list(pi_match)]
@@ -689,7 +693,10 @@ class VdWContact(Interaction):
     ) -> Iterator["InteractionMetadata"]:
         lxyz = ligand.GetConformer()
         rxyz = residue.GetConformer()
+        skip = intra_residue_filter(ligand, residue)
         for la, ra in product(ligand.GetAtoms(), residue.GetAtoms()):
+            if skip is not None and skip((la.GetIdx(),), (ra.GetIdx(),)):
+                continue
             lig = la.GetSymbol()
             res = ra.GetSymbol()
             elements = frozenset((lig, res))
